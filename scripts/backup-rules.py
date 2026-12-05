@@ -29,7 +29,8 @@ def main():
         output.flush()
         os.fsync(output.fileno())
     restored = json.loads(path.read_text())
-    assert restored == payload, 'Backup verification failed'
+    if restored != payload:
+        raise RuntimeError('Backup verification failed')
     print(f'Verified {len(rules)} rules and {len(categories)} referenced categories: {path}')
 
 

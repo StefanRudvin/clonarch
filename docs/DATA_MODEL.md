@@ -118,6 +118,17 @@ CSV fingerprinting includes account, date, currency, signed amount, normalized d
 
 Run: `id`, `connection_id`, `starting_cursor`, `next_cursor?`, `connection_generation`, `state`, `page_count`, `safe_error?`, timestamps. Stage added/modified/removed rows by run; cursor and canonical writes commit together after complete paging. Discard/restart invalidated pagination. Check generation/state again at commit so disconnect or account selection changes cannot be undone by an in-flight sync.
 
+## Implemented 0.1 addition: monthly manual expenses (2026-10-29)
+
+This is a concrete addition to the running schema, separate from proposed recurring hints, income planning and annual-bill allocations.
+
+- `recurring_expenses`: `id` (client UUID idempotency key, primary key), `request_json` (canonical original request for idempotent replay), `account_id` FK, signed integer USD `amount_minor` (negative), `description`, nullable `category_id` FK, `spend_type`, inclusive `start_date`, nullable inclusive `end_date`, nullable `next_date` persisted cursor, `active`, edit `version`, UTC `created_at`. Start date's original day is the monthly anchor, not the most recent clipped date. No account/start-date edits or resumption of stopped/ended schedules.
+- `recurring_occurrences`: composite primary key `(recurring_id, purchase_date)`, FK `recurring_id`, unique FK `transaction_id`. The occurrence references the ordinary ledger transaction; it is not a second financial amount. No new columns added to existing transaction tables.
+- Generated transactions use `source=manual_recurring`, `kind=expense`, `status=posted`, `currency=USD`, explicit locked/reviewed category and spend type, purchase and posted dates equal to due date. Nullable `recurring_id` in the API is derived through the occurrence table. Manual edits to a payment are independent of its template.
+- Implemented manual deletion sets the ordinary transaction's `status=deleted`; its original amount/dates/source, allocation and permanent occurrence reference remain. No schema migration/new delete column. Only manual/manual-recurring rows without a Plaid source alias can be deleted; API `can_delete` is derived, not stored. Deleted rows do not count in any posted report/list; replays find the retained occurrence and cannot regenerate it. Template state is unchanged. No undo API or complete audit log is claimed.
+- Generation is serialized by SQLite `BEGIN IMMEDIATE`; ledger inserts, occurrence identity and cursor advance commit together. Failed work rolls back; replay sees the permanent occurrence identity and does not recreate or overwrite an existing payment. Template edits use optimistic versions and first materialize dates already due using the old values. No automatic cross-account/bank/import matching.
+- New tables are created by the existing `Base.metadata.create_all` startup path. This does not claim Alembic migrations are wired in. Take a private SQLite online backup before deployment. Rule-only GitHub snapshots do not protect these schedules or transaction history.
+
 ## Annual-bill normalization
 
 ### expense_allocations

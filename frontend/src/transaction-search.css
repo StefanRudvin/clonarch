@@ -1,0 +1,21 @@
+.tabs { overflow-x: auto; }
+.tabs button { white-space: nowrap; }
+.global-search-form { display: grid; grid-template-columns: minmax(200px, 1fr) 150px auto; align-items: end; gap: 12px; margin: 18px 0 10px; }
+.global-search-form label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+.global-search-form input, .global-search-form select { width: 100%; min-width: 0; border: 1px solid #dfe6e0; border-radius: 8px; padding: 10px; background: #fff; color: #304138; font: inherit; }
+.search-count { font-size: 12px; margin: 18px 0 8px; }
+.all-months-badge { border: 1px solid #dfe6e0; border-radius: 9px; padding: 10px 18px; font-size: 13px; }
+.all-months-list .tx-row { grid-template-columns: 90px 90px 1fr; }
+.search-description { display: block; font-size: 11px; margin-top: 4px; overflow-wrap: anywhere; color: #69786f; }
+.search-pagination { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 22px 0 12px; font-size: 12px; }
+.search-pagination button:disabled { opacity: .5; cursor: not-allowed; }
+[data-theme='dark'] :is(.global-search-form input, .global-search-form select) { background: #1c1c1f; border-color: #525258; color: #e4e4e7; }
+[data-theme='dark'] .all-months-badge { border-color: #525258; }
+[data-theme='dark'] .search-description { color: #b4b4bc; }
+@media (max-width: 760px) {
+  .global-search-form { grid-template-columns: 1fr auto; }
+  .global-search-form label:first-child { grid-column: 1 / -1; }
+  .all-months-list .tx-row { grid-template-columns: 90px 1fr; }
+  .all-months-list .tx-main { grid-column: 1 / -1; }
+  .search-pagination { flex-wrap: wrap; }
+}

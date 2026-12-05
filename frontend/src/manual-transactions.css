@@ -1,0 +1,15 @@
+.entry-form .monthly-toggle { flex-direction: row; align-items: center; gap: 9px; font-size: 12px; }
+.entry-form .monthly-toggle input { width: auto; accent-color: var(--focus); }
+.recurring-note { grid-column: 1 / -1; margin: 0; }
+.manual-account { display: flex; align-items: flex-end; gap: 10px; }
+.manual-account label { flex: 1; }
+.recurring-list { margin-top: 25px; border-top: 1px solid #e5eae6; padding-top: 16px; }
+.recurring-list h3 { font-size: 14px; margin: 0 0 8px; }
+.recurring-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 14px 0; border-top: 1px solid #e5eae6; }
+.recurring-row strong, .recurring-row small { display: block; overflow-wrap: anywhere; }
+.recurring-row strong { font-size: 12px; }
+.recurring-row small { font-size: 11px; color: #69786f; margin-top: 5px; }
+.recurring-editor { padding-bottom: 18px; }
+[data-theme='dark'] :is(.recurring-row, .recurring-list) { border-color: #38383d; }
+[data-theme='dark'] .recurring-row small { color: #b4b4bc; }
+@media (max-width: 760px) { .recurring-row { align-items: flex-start; flex-direction: column; } }

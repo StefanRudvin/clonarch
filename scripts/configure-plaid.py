@@ -6,7 +6,6 @@ import getpass
 import json
 import os
 import re
-import secrets
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,7 +14,23 @@ CONFIG_PATH = SECRET_DIR / "plaid.json"
 KEY_PATH = SECRET_DIR / "plaid-fernet.key"
 
 
+def _write_private(path: Path, data: bytes) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
 def main() -> None:
+    os.umask(0o077)
     try:
         from cryptography.fernet import Fernet
     except ImportError as exc:
@@ -36,15 +51,9 @@ def main() -> None:
     if input("Confirm these are Production credentials for your Plaid Trial. Type PRODUCTION: ").strip() != "PRODUCTION":
         raise SystemExit("No changes made.")
     if not KEY_PATH.exists():
-        key_tmp = KEY_PATH.with_suffix(".key.tmp")
-        key_tmp.write_bytes(Fernet.generate_key())
-        os.chmod(key_tmp, 0o600)
-        os.replace(key_tmp, KEY_PATH)
+        _write_private(KEY_PATH, Fernet.generate_key())
     config = {"client_id": client_id, "secret": secret, "environment": "production"}
-    tmp = CONFIG_PATH.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(config, separators=(",", ":")) + "\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, CONFIG_PATH)
+    _write_private(CONFIG_PATH, (json.dumps(config, separators=(",", ":")) + "\n").encode("utf-8"))
     print("Plaid Production credentials saved locally with mode 0600. Values were not displayed.")
     print("Reload Clonarch in your browser; the running server reads this private config on demand.")
 

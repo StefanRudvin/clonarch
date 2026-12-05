@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import calendar
 import csv
+import logging
 import hashlib
 import io
 import json
@@ -24,10 +26,10 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, Text, create_engine, select
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, Text, case, create_engine, event, func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from starlette.staticfiles import StaticFiles
 
 ROOT = Path(__file__).resolve().parents[3]
 DATA_DIR = Path(os.environ.get("CLONARCH_DATA_DIR", ROOT / "var")).resolve()
@@ -47,12 +49,76 @@ try:
 except ZoneInfoNotFoundError as exc:
     raise RuntimeError(f"Invalid CLONARCH_TIMEZONE: {TIMEZONE}") from exc
 
+def _set_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA busy_timeout=20000")
+    finally:
+        cursor.close()
+
+
+def configure_sqlite_engine(target_engine) -> None:
+    if not event.contains(target_engine, "connect", _set_sqlite_pragmas):
+        event.listen(target_engine, "connect", _set_sqlite_pragmas)
+
+
+def compile_re2(pattern: str):
+    options = re2.Options()
+    options.case_sensitive = False
+    options.log_errors = False
+    options.max_mem = 2 * 1024 * 1024
+    return re2.compile(pattern, options=options)
+
+
 DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
 os.chmod(DATA_DIR, 0o700)
 engine = create_engine(f"sqlite:///{DB_PATH}", connect_args={"check_same_thread": False, "timeout": 20})
+configure_sqlite_engine(engine)
 SessionLocal = sessionmaker(engine, expire_on_commit=False)
-csrf_sessions: dict[str, str] = {}
+CSRF_TTL_SECONDS = 28800
+MAX_CSRF_SESSIONS = 1000
+csrf_sessions: dict[str, tuple[str, float]] = {}
+csrf_lock = threading.Lock()
 plaid_sync_lock = threading.Lock()
+
+
+def _prune_csrf_sessions(now: float) -> None:
+    expired = [sid for sid, (_, expires_at) in csrf_sessions.items() if expires_at <= now]
+    for sid in expired:
+        csrf_sessions.pop(sid, None)
+    while len(csrf_sessions) >= MAX_CSRF_SESSIONS:
+        oldest = min(csrf_sessions.items(), key=lambda item: item[1][1])[0]
+        csrf_sessions.pop(oldest, None)
+
+
+def _get_valid_csrf(session_id: str) -> str | None:
+    now = time.monotonic()
+    with csrf_lock:
+        entry = csrf_sessions.get(session_id)
+        if not entry:
+            return None
+        token, expires_at = entry
+        if expires_at <= now:
+            csrf_sessions.pop(session_id, None)
+            return None
+        return token
+
+
+def _issue_csrf_session(existing_session_id: str | None) -> tuple[str, str]:
+    now = time.monotonic()
+    with csrf_lock:
+        if existing_session_id:
+            entry = csrf_sessions.get(existing_session_id)
+            if entry and entry[1] > now:
+                token = entry[0]
+                csrf_sessions[existing_session_id] = (token, now + CSRF_TTL_SECONDS)
+                return existing_session_id, token
+        _prune_csrf_sessions(now)
+        session_id = secrets.token_urlsafe(32)
+        token = secrets.token_urlsafe(32)
+        csrf_sessions[session_id] = (token, now + CSRF_TTL_SECONDS)
+        return session_id, token
 
 
 class Base(DeclarativeBase):
@@ -94,6 +160,30 @@ class Transaction(Base):
     rule_locked: Mapped[bool] = mapped_column(Boolean, default=False)
     rule_reviewed: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class RecurringExpense(Base):
+    __tablename__ = "recurring_expenses"
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    request_json: Mapped[str] = mapped_column(Text)
+    account_id: Mapped[str] = mapped_column(ForeignKey("accounts.id"))
+    amount_minor: Mapped[int] = mapped_column(Integer)
+    description: Mapped[str] = mapped_column(String(500))
+    category_id: Mapped[str | None] = mapped_column(ForeignKey("categories.id"), nullable=True)
+    spend_type: Mapped[str] = mapped_column(String(20), default="regular")
+    start_date: Mapped[date] = mapped_column(Date)
+    end_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    next_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class RecurringOccurrence(Base):
+    __tablename__ = "recurring_occurrences"
+    recurring_id: Mapped[str] = mapped_column(ForeignKey("recurring_expenses.id"), primary_key=True)
+    purchase_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    transaction_id: Mapped[str] = mapped_column(ForeignKey("transactions.id"), unique=True)
 
 
 class Rule(Base):
@@ -160,9 +250,29 @@ class PlaidTransactionSource(Base):
     transaction_id: Mapped[str] = mapped_column(ForeignKey("transactions.id"))
 
 
+class AccountIn(BaseModel):
+    model_config = {"extra": "forbid"}
+    name: str = Field(min_length=1, max_length=100)
+    owner: str = Field(default="Household", min_length=1, max_length=100)
+    kind: Literal["credit_card", "checking", "cash", "other"] = "credit_card"
+
+    @field_validator("name", "owner")
+    @classmethod
+    def trim_non_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Value cannot be blank")
+        return value
+
+
+class PlaidExchangeIn(BaseModel):
+    public_token: str = Field(min_length=1, max_length=4096)
+    metadata: dict[str, Any] | None = None
+
+
 class TransactionIn(BaseModel):
     account_id: str
-    amount_minor: int
+    amount_minor: int = Field(ge=-100_000_000_000, le=100_000_000_000)
     purchase_date: date
     posted_date: date | None = None
     description: str = Field(min_length=1, max_length=500)
@@ -191,6 +301,66 @@ class TransactionIn(BaseModel):
         return self
 
 
+class RecurringExpenseIn(BaseModel):
+    model_config = {"extra": "forbid"}
+    account_id: str
+    amount_minor: int = Field(strict=True, ge=-100_000_000_000, lt=0)
+    description: str = Field(min_length=1, max_length=500)
+    category_id: str | None = None
+    spend_type: Literal["regular", "exceptional"] = "regular"
+    start_date: date = Field(ge=date(1900, 1, 1), le=date(9998, 12, 31))
+    end_date: date | None = None
+
+    @field_validator("description")
+    @classmethod
+    def trim_description(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Description cannot be blank")
+        return value
+
+    @model_validator(mode="after")
+    def check_dates(self):
+        if self.end_date and self.end_date < self.start_date:
+            raise ValueError("End date must be on or after the start date")
+        return self
+
+
+class RecurringExpensePatch(BaseModel):
+    model_config = {"extra": "forbid"}
+    expected_version: int = Field(strict=True, ge=1)
+    amount_minor: int | None = Field(default=None, strict=True, ge=-100_000_000_000, lt=0)
+    description: str | None = Field(default=None, min_length=1, max_length=500)
+    category_id: str | None = None
+    spend_type: Literal["regular", "exceptional"] | None = None
+    end_date: date | None = None
+    active: Literal[False] | None = None
+
+    @model_validator(mode="after")
+    def check_changes(self):
+        changes = self.model_fields_set - {"expected_version"}
+        if not changes:
+            raise ValueError("At least one change is required")
+        for key in changes - {"category_id", "end_date"}:
+            if getattr(self, key) is None:
+                raise ValueError(f"{key} cannot be null")
+        if self.description is not None:
+            self.description = self.description.strip()
+            if not self.description:
+                raise ValueError("Description cannot be blank")
+        return self
+
+
+class TransactionSearchIn(BaseModel):
+    model_config = {"extra": "forbid"}
+    query: str = Field(default="", max_length=512)
+    mode: Literal["text", "regex"] = "text"
+    hide_non_expenses: bool = False
+    uncategorized: bool = False
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=50, ge=1, le=100)
+
+
 class TransactionPatch(BaseModel):
     category_id: str | None = None
     spend_type: Literal["regular", "exceptional"] | None = None
@@ -204,7 +374,15 @@ class RuleIn(BaseModel):
     category_id: str | None = None
     spend_type: Literal["regular", "exceptional"] = "regular"
     kind: Literal["expense", "refund", "income", "transfer", "interest"] | None = None
-    priority: int = 100
+    priority: int = Field(default=100, ge=0, le=10000)
+
+    @field_validator("name")
+    @classmethod
+    def trim_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Rule name cannot be blank")
+        return value
 
     @field_validator("pattern")
     @classmethod
@@ -212,7 +390,7 @@ class RuleIn(BaseModel):
         if len(value) > 512:
             raise ValueError("Regex too long")
         try:
-            re2.compile(value)
+            compile_re2(value)
         except Exception as exc:
             raise ValueError("Unsupported or invalid RE2 expression") from exc
         return value
@@ -232,7 +410,7 @@ class RulePatch(BaseModel):
     def safe_pattern(cls, value: str | None) -> str | None:
         if value is not None:
             try:
-                re2.compile(value)
+                compile_re2(value)
             except Exception as exc:
                 raise ValueError("Unsupported or invalid RE2 expression") from exc
         return value
@@ -245,11 +423,19 @@ class RuleFromTransactionIn(BaseModel):
     spend_type: Literal["regular", "exceptional"] | None = None
     kind: Literal["expense", "refund", "income", "transfer", "interest"] | None = None
 
+    @field_validator("name")
+    @classmethod
+    def trim_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Rule name cannot be blank")
+        return value
+
     @field_validator("pattern")
     @classmethod
     def safe_pattern(cls, value: str) -> str:
         try:
-            re2.compile(value)
+            compile_re2(value)
         except Exception as exc:
             raise ValueError("Unsupported or invalid RE2 expression") from exc
         return value
@@ -337,47 +523,97 @@ def envelope(data: Any, request: Request, revision: int | None = None):
     return result
 
 
+def is_manual_only(tx: Transaction, db: Session) -> bool:
+    return tx.source in {"manual", "manual_recurring"} and db.scalar(
+        select(PlaidTransactionSource.external_transaction_id)
+        .where(PlaidTransactionSource.transaction_id == tx.id).limit(1)
+    ) is None
+
+
+def tx_dicts(rows: list[Transaction], db: Session) -> list[dict[str, Any]]:
+    if not rows:
+        return []
+    tx_ids = [tx.id for tx in rows]
+    account_ids = {tx.account_id for tx in rows}
+    category_ids = {tx.category_id for tx in rows if tx.category_id}
+    accounts_map = {a.id: a for a in db.scalars(select(Account).where(Account.id.in_(account_ids))).all()}
+    categories_map = ({c.id: c for c in db.scalars(select(Category).where(Category.id.in_(category_ids))).all()}
+                      if category_ids else {})
+    allocations_map = {a.transaction_id: a for a in db.scalars(
+        select(Allocation).where(Allocation.transaction_id.in_(tx_ids))).all()}
+    plaid_tx_ids = set(db.scalars(
+        select(PlaidTransactionSource.transaction_id).where(PlaidTransactionSource.transaction_id.in_(tx_ids))).all())
+    recurring_map = {occ.transaction_id: occ.recurring_id for occ in db.scalars(
+        select(RecurringOccurrence).where(RecurringOccurrence.transaction_id.in_(tx_ids))).all()}
+    result = []
+    for tx in rows:
+        category = categories_map.get(tx.category_id) if tx.category_id else None
+        account = accounts_map.get(tx.account_id)
+        allocation = allocations_map.get(tx.id)
+        can_delete = tx.status != "deleted" and tx.source in {"manual", "manual_recurring"} and tx.id not in plaid_tx_ids
+        result.append({
+            "id": tx.id, "account_id": tx.account_id, "account_name": account.name if account else "Unknown",
+            "amount_minor": tx.amount_minor, "currency": "USD", "purchase_date": tx.purchase_date.isoformat(),
+            "posted_date": tx.posted_date.isoformat() if tx.posted_date else None,
+            "date_provenance": ("manual_purchase" if tx.source == "manual_recurring" else
+                                "posted_income" if tx.kind in {"income", "interest"} and tx.posted_date else
+                                "posted_fallback" if tx.posted_date and tx.purchase_date == tx.posted_date else "purchase_date"),
+            "description": tx.description, "merchant": tx.merchant, "kind": tx.kind,
+            "category_id": tx.category_id, "category": category.name if category else "Uncategorized",
+            "spend_type": tx.spend_type, "event": tx.event, "source": tx.source, "status": tx.status,
+            "rule_locked": tx.rule_locked, "can_delete": can_delete,
+            "recurring_id": recurring_map.get(tx.id),
+            "allocation": ({"start_month": allocation.start_month, "end_month_exclusive": allocation.end_month_exclusive}
+                           if allocation else None),
+        })
+    return result
+
+
 def tx_dict(tx: Transaction, db: Session) -> dict[str, Any]:
-    category = db.get(Category, tx.category_id) if tx.category_id else None
-    account = db.get(Account, tx.account_id)
-    allocation = db.scalar(select(Allocation).where(Allocation.transaction_id == tx.id))
-    return {
-        "id": tx.id, "account_id": tx.account_id, "account_name": account.name if account else "Unknown",
-        "amount_minor": tx.amount_minor, "currency": "USD", "purchase_date": tx.purchase_date.isoformat(),
-        "posted_date": tx.posted_date.isoformat() if tx.posted_date else None,
-        "date_provenance": ("posted_income" if tx.kind in {"income", "interest"} and tx.posted_date else
-                            "posted_fallback" if tx.posted_date and tx.purchase_date == tx.posted_date else "purchase_date"),
-        "description": tx.description, "merchant": tx.merchant, "kind": tx.kind,
-        "category_id": tx.category_id, "category": category.name if category else "Uncategorized",
-        "spend_type": tx.spend_type, "event": tx.event, "source": tx.source, "status": tx.status,
-        "rule_locked": tx.rule_locked,
-        "allocation": ({"start_month": allocation.start_month, "end_month_exclusive": allocation.end_month_exclusive}
-                       if allocation else None),
-    }
+    return tx_dicts([tx], db)[0]
 
 
-def apply_rules(tx: Transaction, db: Session) -> None:
-    if tx.rule_locked:
-        return
+def _rule_kind_compatible(kind: str | None, amount_minor: int) -> bool:
+    if kind == "expense" and amount_minor > 0:
+        return False
+    if kind in {"income", "refund"} and amount_minor < 0:
+        return False
+    return True
+
+
+def load_compiled_rules(db: Session) -> list[tuple[Rule, Any]]:
     rules = db.scalars(select(Rule).where(Rule.enabled.is_(True)).order_by(Rule.priority, Rule.id)).all()
+    compiled_rules: list[tuple[Rule, Any]] = []
+    for rule in rules:
+        try:
+            compiled_rules.append((rule, compile_re2(rule.pattern)))
+        except Exception:
+            logging.getLogger(__name__).warning("Skipping invalid RE2 rule %s", rule.id)
+    return compiled_rules
+
+
+def apply_rules(tx: Transaction, db: Session, compiled_rules: list[tuple[Rule, Any]] | None = None,
+                *, force: bool = False) -> bool:
+    if tx.rule_locked and not force:
+        return False
+    if compiled_rules is None:
+        compiled_rules = load_compiled_rules(db)
     text = tx.description.casefold()[:4096]
     texts = [text]
     if tx.merchant and tx.merchant.casefold() != text:
         texts.append(tx.merchant.casefold()[:4096])
-    options = re2.Options()
-    options.case_sensitive = False
-    for rule in rules:
-        try:
-            compiled = re2.compile(rule.pattern, options=options)
-            match = any(compiled.search(value) for value in texts)
-        except Exception:
-            match = False
-        if match:
+    for rule, compiled in compiled_rules:
+        if any(compiled.search(value) for value in texts):
             tx.category_id = rule.category_id
             tx.spend_type = rule.spend_type
-            if rule.kind:
+            if tx.spend_type == "regular":
+                tx.event = None
+            if rule.kind and _rule_kind_compatible(rule.kind, tx.amount_minor):
                 tx.kind = rule.kind
-            return
+            if force:
+                tx.rule_locked = False
+            return True
+    return False
 
 
 def validate_tx(payload: TransactionIn, db: Session):
@@ -402,8 +638,64 @@ def seed(db: Session):
     db.commit()
 
 
+def household_today() -> date:
+    return datetime.now(ZoneInfo(TIMEZONE)).date()
+
+
+def next_monthly_date(start: date, current: date) -> date | None:
+    year, month = current.year + (current.month == 12), current.month % 12 + 1
+    if year > 9999:
+        return None
+    return date(year, month, min(start.day, calendar.monthrange(year, month)[1]))
+
+
+def materialize_recurring(db: Session, today: date, recurring_id: str | None = None) -> int:
+    """Caller holds BEGIN IMMEDIATE; occurrences + cursor commit together, without provider calls."""
+    stmt = select(RecurringExpense).where(RecurringExpense.active.is_(True), RecurringExpense.next_date <= today)
+    if recurring_id is not None:
+        stmt = stmt.where(RecurringExpense.id == recurring_id)
+    created = 0
+    for schedule in db.scalars(stmt).all():
+        while schedule.next_date and schedule.next_date <= today:
+            due = schedule.next_date
+            if schedule.end_date and due > schedule.end_date:
+                break
+            if not db.get(RecurringOccurrence, (schedule.id, due)):
+                tx = Transaction(account_id=schedule.account_id, amount_minor=schedule.amount_minor,
+                                 purchase_date=due, posted_date=due, description=schedule.description,
+                                 kind="expense", category_id=schedule.category_id, spend_type=schedule.spend_type,
+                                 source="manual_recurring", status="posted", rule_locked=True, rule_reviewed=True)
+                db.add(tx)
+                db.flush()
+                db.add(RecurringOccurrence(recurring_id=schedule.id, purchase_date=due, transaction_id=tx.id))
+                created += 1
+            schedule.next_date = next_monthly_date(schedule.start_date, due)
+        if schedule.end_date and schedule.next_date and schedule.next_date > schedule.end_date:
+            schedule.next_date = None
+    return created
+
+
+def catch_up_recurring() -> int:
+    with SessionLocal() as db:
+        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        created = materialize_recurring(db, household_today())
+        db.commit()
+        return created
+
+
+def recurring_worker(stop: threading.Event):
+    while not stop.wait(60):
+        try:
+            catch_up_recurring()
+        except Exception as exc:
+            # Do not log statements/parameters containing financial descriptions.
+            logging.getLogger(__name__).error("Recurring expense generation failed (%s); will retry in 60 seconds", type(exc).__name__)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    os.umask(0o077)
+    configure_sqlite_engine(engine)
     with engine.begin() as conn:
         conn.exec_driver_sql("PRAGMA journal_mode=WAL")
         conn.exec_driver_sql("PRAGMA foreign_keys=ON")
@@ -416,10 +708,23 @@ async def lifespan(_: FastAPI):
         rule_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(rules)")}
         if "kind" not in rule_columns:
             conn.exec_driver_sql("ALTER TABLE rules ADD COLUMN kind VARCHAR(20)")
+        conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_transactions_status_purchase_date ON transactions (status, purchase_date)")
+        conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_transactions_account_id ON transactions (account_id)")
+        conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_transactions_category_id ON transactions (category_id)")
+        conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_plaid_tx_sources_transaction_id ON plaid_transaction_sources (transaction_id)")
+        conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_recurring_expenses_active_next_date ON recurring_expenses (active, next_date)")
     with SessionLocal() as db:
         seed(db)
-    yield
-    engine.dispose()
+    catch_up_recurring()
+    stop = threading.Event()
+    worker = threading.Thread(target=recurring_worker, args=(stop,), name="clonarch-recurring", daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        worker.join(timeout=5)
+        engine.dispose()
 
 
 app = FastAPI(title="Clonarch", version="0.1.0", lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -433,7 +738,8 @@ async def browser_safety(request: Request, call_next):
         origin = request.headers.get("origin")
         session_id = request.cookies.get("clonarch_session")
         token = request.headers.get("x-csrf-token")
-        if origin != APP_ORIGIN or not session_id or csrf_sessions.get(session_id) != token:
+        expected = _get_valid_csrf(session_id) if session_id else None
+        if origin != APP_ORIGIN or not expected or not token or not secrets.compare_digest(expected, token):
             return JSONResponse({"error": {"code": "CSRF_REJECTED", "message": "Refresh Clonarch and retry"}}, status_code=403)
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
@@ -446,28 +752,40 @@ async def browser_safety(request: Request, call_next):
 
 @app.get("/api/v1/context")
 def context(request: Request):
-    session_id = request.cookies.get("clonarch_session") or secrets.token_urlsafe(32)
-    csrf = csrf_sessions.setdefault(session_id, secrets.token_urlsafe(32))
+    session_id, csrf = _issue_csrf_session(request.cookies.get("clonarch_session"))
     response = JSONResponse(envelope({"name": "Clonarch", "currency": "USD", "timezone": TIMEZONE,
                                       "date_basis": "purchase date; posted fallback shown",
                                       "features": {"plaid": plaid_configuration() is not None, "jex": False, "imports": True}}, request))
-    response.set_cookie("clonarch_session", session_id, httponly=True, samesite="strict", secure=False, max_age=28800, path="/")
+    response.set_cookie("clonarch_session", session_id, httponly=True, samesite="strict", secure=False, max_age=CSRF_TTL_SECONDS, path="/")
     response.headers["X-CSRF-Token"] = csrf
     return response
+
+
+def utc_iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 @app.get("/api/v1/plaid/status")
 def plaid_status(request: Request, db: Session = Depends(db_session)):
     configured = plaid_configuration() is not None
     rows = db.scalars(select(PlaidConnection).order_by(PlaidConnection.created_at)).all()
+    all_links = db.scalars(select(PlaidAccountLink)).all()
+    account_ids = {link.account_id for link in all_links}
+    accounts_map = ({a.id: a for a in db.scalars(select(Account).where(Account.id.in_(account_ids))).all()}
+                    if account_ids else {})
+    links_by_conn: dict[str, list[PlaidAccountLink]] = {}
+    for link in all_links:
+        links_by_conn.setdefault(link.connection_id, []).append(link)
     return envelope({"configured": configured, "environment": "production" if configured else None,
                      "history_days_requested": 365, "connections": [{
                          "id": c.id, "institution_name": c.institution_name or "Financial institution",
                          "state": c.state, "update_status": c.update_status,
-                         "last_success_at": c.last_success_at.isoformat() if c.last_success_at else None,
-                         "accounts": [{"name": (db.get(Account, link.account_id).name if db.get(Account, link.account_id) else "Account"),
+                         "last_success_at": utc_iso(c.last_success_at),
+                         "accounts": [{"name": (accounts_map[link.account_id].name if link.account_id in accounts_map else "Account"),
                                        "mask": link.mask, "subtype": link.subtype}
-                                      for link in db.scalars(select(PlaidAccountLink).where(PlaidAccountLink.connection_id == c.id)).all()]
+                                      for link in links_by_conn.get(c.id, [])]
                      } for c in rows]}, request)
 
 
@@ -483,11 +801,11 @@ def plaid_link_token(request: Request):
 
 
 @app.post("/api/v1/plaid/exchange")
-def plaid_exchange(payload: dict, request: Request, db: Session = Depends(db_session)):
-    public_token = payload.get("public_token")
-    metadata = payload.get("metadata") or {}
-    if not isinstance(public_token, str) or not public_token or len(public_token) > 4096:
-        raise HTTPException(422, "Invalid Plaid Link token")
+def plaid_exchange(payload: PlaidExchangeIn, request: Request, db: Session = Depends(db_session)):
+    public_token = payload.public_token
+    metadata = payload.metadata if isinstance(payload.metadata, dict) else {}
+    raw_institution = metadata.get("institution")
+    institution_meta = raw_institution if isinstance(raw_institution, dict) else {}
     configured = plaid_configuration()
     if not configured:
         raise HTTPException(409, "Plaid credentials are not configured")
@@ -500,13 +818,14 @@ def plaid_exchange(payload: dict, request: Request, db: Session = Depends(db_ses
     connection = db.scalar(select(PlaidConnection).where(PlaidConnection.item_id == item_id))
     if connection:
         raise HTTPException(409, "This Plaid connection is already saved; use the existing connection")
-    connection = PlaidConnection(item_id=item_id, institution_id=str(metadata.get("institution", {}).get("institution_id") or "")[:100] or None,
-                                 institution_name=str(metadata.get("institution", {}).get("name") or "")[:160] or None,
+    accounts_response = plaid_api("accounts/get", {"access_token": access_token})
+    connection = PlaidConnection(item_id=item_id,
+                                 institution_id=str(institution_meta.get("institution_id") or "")[:100] or None,
+                                 institution_name=str(institution_meta.get("name") or "")[:160] or None,
                                  access_token_encrypted=fernet.encrypt(access_token.encode()).decode(), state="active")
     db.add(connection)
-    db.commit()
-    accounts_response = plaid_api("accounts/get", {"access_token": access_token})
-    saved_accounts = []
+    db.flush()
+    saved_accounts: list[Account] = []
     institution = connection.institution_name or "Plaid"
     for provider_account in accounts_response.get("accounts", []):
         external_id = provider_account.get("account_id")
@@ -514,7 +833,9 @@ def plaid_exchange(payload: dict, request: Request, db: Session = Depends(db_ses
             continue
         existing = db.scalar(select(PlaidAccountLink).where(PlaidAccountLink.external_account_id == external_id))
         if existing:
-            saved_accounts.append(existing.account_id)
+            existing_account = db.get(Account, existing.account_id)
+            if existing_account:
+                saved_accounts.append(existing_account)
             continue
         account_type = provider_account.get("type")
         subtype = str(provider_account.get("subtype") or "")[:50]
@@ -529,11 +850,11 @@ def plaid_exchange(payload: dict, request: Request, db: Session = Depends(db_ses
         link = PlaidAccountLink(connection_id=connection.id, external_account_id=external_id,
                                 account_id=account.id, mask=mask, subtype=subtype or None)
         db.add(link)
-        saved_accounts.append(account.id)
+        saved_accounts.append(account)
     db.commit()
     return envelope({"connection_id": connection.id, "institution_name": institution,
-                     "accounts": [{"id": account_id, "name": db.get(Account, account_id).name,
-                                   "kind": db.get(Account, account_id).kind} for account_id in saved_accounts]}, request)
+                     "accounts": [{"id": account.id, "name": account.name, "kind": account.kind}
+                                  for account in saved_accounts]}, request)
 
 
 def sync_plaid_connection(connection: PlaidConnection, db: Session) -> dict[str, Any]:
@@ -580,28 +901,24 @@ def sync_plaid_connection(connection: PlaidConnection, db: Session) -> dict[str,
 
     links = {link.external_account_id: link for link in db.scalars(
         select(PlaidAccountLink).where(PlaidAccountLink.connection_id == connection.id)).all()}
+    linked_account_ids = {link.account_id for link in links.values()}
+    accounts_by_id = ({a.id: a for a in db.scalars(select(Account).where(Account.id.in_(linked_account_ids))).all()}
+                      if linked_account_ids else {})
+    compiled_rules = load_compiled_rules(db)
     replaced_pending: set[str] = set()
     added_count = modified_count = removed_count = skipped = 0
     for row, is_added in [(r, True) for r in added] + [(r, False) for r in modified]:
         external_account_id = row.get("account_id")
         account_link = links.get(external_account_id)
         external_id = row.get("transaction_id")
-        if not account_link or not isinstance(external_id, str):
+        account = accounts_by_id.get(account_link.account_id) if account_link else None
+        if not account_link or not account or not isinstance(external_id, str):
             skipped += 1
             continue
-        source = db.get(PlaidTransactionSource, external_id)
-        pending_id = row.get("pending_transaction_id")
-        if source is None and isinstance(pending_id, str) and pending_id:
-            source = db.get(PlaidTransactionSource, pending_id)
-            if source:
-                replaced_pending.add(pending_id)
-        if source:
-            tx = db.get(Transaction, source.transaction_id)
-        else:
-            tx = Transaction(account_id=account_link.account_id, amount_minor=0, purchase_date=date.today(),
-                             description="", source="plaid", status="pending")
-            db.add(tx)
-            db.flush()
+        iso_currency = row.get("iso_currency_code") or "USD"
+        if iso_currency != "USD":
+            skipped += 1
+            continue
         try:
             pla_amount = Decimal(str(row.get("amount")))
             cents = pla_amount * 100
@@ -616,7 +933,42 @@ def sync_plaid_connection(connection: PlaidConnection, db: Session) -> dict[str,
             continue
         description = str(row.get("name") or row.get("original_description") or "Plaid transaction")[:500]
         merchant = str(row.get("merchant_name") or "")[:200] or None
-        is_card = (db.get(Account, account_link.account_id).kind == "credit_card")
+        is_pending = bool(row.get("pending"))
+        source = db.get(PlaidTransactionSource, external_id)
+        pending_id = row.get("pending_transaction_id")
+        pending_source = None
+        if source is None and isinstance(pending_id, str) and pending_id:
+            pending_source = db.get(PlaidTransactionSource, pending_id)
+            if pending_source:
+                source = pending_source
+                replaced_pending.add(pending_id)
+        tx = db.get(Transaction, source.transaction_id) if source else None
+        if tx is None:
+            # Only the explicit, owner-approved duplicate-Item maintenance path
+            # can create these markers. Reuse each preserved source once when
+            # its canonical feed later supplies exactly the same posted record.
+            # This is NOT general cross-account or fuzzy transaction deduping.
+            preserved = db.scalar(select(Transaction).where(
+                Transaction.account_id == account_link.account_id,
+                Transaction.source == "plaid_reconciled",
+                Transaction.status == ("pending" if is_pending else "posted"),
+                Transaction.currency == iso_currency,
+                Transaction.amount_minor == amount_minor,
+                Transaction.purchase_date == purchase,
+                Transaction.posted_date == posted,
+                Transaction.description == description,
+            ).order_by(Transaction.id).limit(1)) if source is None else None
+            if preserved:
+                tx = preserved
+            else:
+                tx = Transaction(account_id=account_link.account_id, amount_minor=amount_minor,
+                                 purchase_date=purchase, posted_date=posted, description=description,
+                                 merchant=merchant, source="plaid", status="pending" if is_pending else "posted")
+                db.add(tx)
+                db.flush()
+                if source is not None:
+                    source.transaction_id = tx.id
+        is_card = account.kind == "credit_card"
         classification_text = f"{description} {merchant or ''}".casefold()
         payment_hint = bool(re.search(r"\b(payment|autopay|payment thank you|credit card|cardmember|online payment|transfer)\b", classification_text))
         payroll_hint = bool(re.search(r"\b(payroll|paycheck|salary|direct deposit|employer)\b", classification_text))
@@ -635,11 +987,16 @@ def sync_plaid_connection(connection: PlaidConnection, db: Session) -> dict[str,
         tx.posted_date = posted
         tx.description = description
         tx.merchant = merchant
-        tx.kind = kind
-        tx.status = "pending" if row.get("pending") else "posted"
+        if not tx.rule_locked:
+            tx.kind = kind
+        tx.status = "pending" if is_pending else "posted"
         tx.source = "plaid"
         if not tx.rule_locked:
-            apply_rules(tx, db)
+            apply_rules(tx, db, compiled_rules)
+        if pending_source is not None and not is_pending and external_id != pending_id:
+            # Remove the superseded pending alias so a later sync's removed=[pending_id]
+            # cannot mark the posted transaction as removed.
+            db.delete(pending_source)
         if db.get(PlaidTransactionSource, external_id) is None:
             db.add(PlaidTransactionSource(external_transaction_id=external_id,
                                           account_id=account_link.account_id, transaction_id=tx.id))
@@ -683,9 +1040,12 @@ def plaid_sync(connection_id: str, request: Request, db: Session = Depends(db_se
         try:
             result = sync_plaid_connection(connection, db)
         except HTTPException as exc:
-            connection.last_error_code = str(exc.detail)[:100]
-            connection.state = "error" if exc.status_code >= 500 else connection.state
-            db.commit()
+            db.rollback()
+            connection = db.get(PlaidConnection, connection_id)
+            if connection:
+                connection.last_error_code = str(exc.detail)[:100]
+                connection.state = "error" if exc.status_code >= 500 else connection.state
+                db.commit()
             raise
         return envelope(result, request)
     finally:
@@ -705,17 +1065,103 @@ def accounts(request: Request, db: Session = Depends(db_session)):
 
 
 @app.post("/api/v1/accounts", status_code=201)
-def create_account(payload: dict, request: Request, db: Session = Depends(db_session)):
-    name = str(payload.get("name", "")).strip()
-    if not name or len(name) > 100:
-        raise HTTPException(422, "Account name required (max 100 characters)")
-    kind = payload.get("kind", "credit_card")
-    if kind not in {"credit_card", "checking", "cash", "other"}:
-        raise HTTPException(422, "Invalid account kind")
-    account = Account(name=name, owner=str(payload.get("owner", "Household"))[:100], kind=kind)
+def create_account(payload: AccountIn, request: Request, db: Session = Depends(db_session)):
+    account = Account(name=payload.name, owner=payload.owner, kind=payload.kind)
     db.add(account)
     db.commit()
     return envelope({"id": account.id, "name": account.name, "owner": account.owner, "kind": account.kind}, request)
+
+
+def recurring_dict(schedule: RecurringExpense, db: Session,
+                   accounts_map: dict[str, Account] | None = None,
+                   categories_map: dict[str, Category] | None = None) -> dict[str, Any]:
+    account = accounts_map.get(schedule.account_id) if accounts_map is not None else db.get(Account, schedule.account_id)
+    category = (categories_map.get(schedule.category_id) if categories_map is not None else db.get(Category, schedule.category_id)) if schedule.category_id else None
+    return {"id": schedule.id, "account_id": schedule.account_id,
+            "account_name": account.name if account else "Unknown",
+            "amount_minor": schedule.amount_minor, "currency": "USD", "kind": "expense",
+            "description": schedule.description, "category_id": schedule.category_id,
+            "category": category.name if category else "Uncategorized", "spend_type": schedule.spend_type,
+            "start_date": schedule.start_date.isoformat(),
+            "end_date": schedule.end_date.isoformat() if schedule.end_date else None,
+            "next_date": schedule.next_date.isoformat() if schedule.next_date and schedule.active else None,
+            "active": schedule.active, "version": schedule.version}
+
+
+def validate_recurring_category(category_id: str | None, db: Session):
+    if category_id is not None:
+        category = db.get(Category, category_id)
+        if not category or category.archived:
+            raise HTTPException(422, "Choose an active category")
+
+
+@app.get("/api/v1/recurring-expenses")
+def recurring_expenses(request: Request, db: Session = Depends(db_session)):
+    rows = db.scalars(select(RecurringExpense).order_by(RecurringExpense.created_at, RecurringExpense.id)).all()
+    if not rows:
+        return envelope([], request)
+    account_ids = {row.account_id for row in rows}
+    category_ids = {row.category_id for row in rows if row.category_id}
+    accounts_map = {a.id: a for a in db.scalars(select(Account).where(Account.id.in_(account_ids))).all()}
+    categories_map = ({c.id: c for c in db.scalars(select(Category).where(Category.id.in_(category_ids))).all()}
+                      if category_ids else {})
+    return envelope([recurring_dict(row, db, accounts_map, categories_map) for row in rows], request)
+
+
+@app.post("/api/v1/recurring-expenses", status_code=201)
+def create_recurring_expense(payload: RecurringExpenseIn, request: Request,
+                             idempotency_key: uuid.UUID = Header(alias="Idempotency-Key"),
+                             db: Session = Depends(db_session)):
+    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    schedule_id = str(idempotency_key)
+    signature = payload.model_dump_json()
+    existing = db.get(RecurringExpense, schedule_id)
+    if existing:
+        if existing.request_json != signature:
+            raise HTTPException(409, "This request key was already used with different payment details")
+        return envelope(recurring_dict(existing, db), request)
+    if not db.get(Account, payload.account_id):
+        raise HTTPException(422, "Unknown account")
+    validate_recurring_category(payload.category_id, db)
+    schedule = RecurringExpense(id=schedule_id, request_json=signature,
+                                **payload.model_dump(), next_date=payload.start_date)
+    db.add(schedule)
+    db.flush()
+    materialize_recurring(db, household_today(), schedule_id)
+    db.commit()
+    return envelope(recurring_dict(schedule, db), request)
+
+
+@app.patch("/api/v1/recurring-expenses/{schedule_id}")
+def update_recurring_expense(schedule_id: str, payload: RecurringExpensePatch, request: Request,
+                             db: Session = Depends(db_session)):
+    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    schedule = db.get(RecurringExpense, schedule_id)
+    if not schedule:
+        raise HTTPException(404, "Recurring payment not found")
+    if payload.expected_version != schedule.version:
+        raise HTTPException(409, "This payment changed; refresh before editing")
+    if not schedule.active or schedule.next_date is None:
+        raise HTTPException(409, "This payment has ended or stopped; create a new schedule")
+    changes = payload.model_dump(exclude_unset=True, exclude={"expected_version"})
+    today = household_today()
+    if "category_id" in changes:
+        validate_recurring_category(payload.category_id, db)
+    if payload.end_date and (payload.end_date < today or payload.end_date < schedule.start_date):
+        raise HTTPException(422, "An updated end date cannot precede today or the start date")
+    # Dates already due (including today) keep the old template, even after VM downtime.
+    materialized = materialize_recurring(db, today, schedule_id)
+    if schedule.next_date is None and changes.get("active") is not False:
+        if materialized:
+            db.commit()
+        raise HTTPException(409, "This payment has ended; create a new schedule for future payments")
+    for key, value in changes.items():
+        setattr(schedule, key, value)
+    if schedule.end_date and schedule.next_date and schedule.next_date > schedule.end_date:
+        schedule.next_date = None
+    schedule.version += 1
+    db.commit()
+    return envelope(recurring_dict(schedule, db), request)
 
 
 @app.get("/api/v1/categories")
@@ -732,10 +1178,14 @@ def transactions(request: Request, month: str | None = None, spend_type: str | N
     if month:
         if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
             raise HTTPException(422, "month must be YYYY-MM")
-        stmt = stmt.where(Transaction.purchase_date >= date.fromisoformat(month + "-01"))
+        start = date.fromisoformat(month + "-01")
         y, m = map(int, month.split("-"))
         end = date(y + (m == 12), 1 if m == 12 else m + 1, 1)
-        stmt = stmt.where(Transaction.purchase_date < end)
+        effective_date = case(
+            (Transaction.kind.in_(["income", "interest"]), func.coalesce(Transaction.posted_date, Transaction.purchase_date)),
+            else_=Transaction.purchase_date,
+        )
+        stmt = stmt.where(effective_date >= start, effective_date < end)
     if spend_type:
         stmt = stmt.where(Transaction.spend_type == spend_type)
     if category_id == "uncategorized":
@@ -743,7 +1193,51 @@ def transactions(request: Request, month: str | None = None, spend_type: str | N
     elif category_id:
         stmt = stmt.where(Transaction.category_id == category_id)
     rows = db.scalars(stmt.limit(limit)).all()
-    return envelope([tx_dict(tx, db) for tx in rows], request)
+    return envelope(tx_dicts(rows, db), request)
+
+
+@app.post("/api/v1/transactions/search")
+def search_transactions(payload: TransactionSearchIn, request: Request, db: Session = Depends(db_session)):
+    # Query-only POST keeps merchant/regex searches out of URLs/access logs.
+    compiled = None
+    if payload.mode == "regex" and payload.query:
+        try:
+            compiled = compile_re2(payload.query)
+        except Exception:
+            raise HTTPException(422, "Invalid or unsupported RE2 regex (no lookaround or backreferences)") from None
+    terms = payload.query.casefold().split() if payload.mode == "text" else []
+    # One read snapshot for matching/counting plus page serialization. No ledger writes or provider calls.
+    db.connection().exec_driver_sql("BEGIN")
+    stmt = (select(Transaction, Account.name, Account.owner, Category.name)
+            .outerjoin(Account, Transaction.account_id == Account.id)
+            .outerjoin(Category, Transaction.category_id == Category.id)
+            .where(Transaction.status == "posted")
+            .order_by(Transaction.purchase_date.desc(), Transaction.id))
+    if payload.hide_non_expenses:
+        stmt = stmt.where(Transaction.kind.not_in(["transfer", "income", "interest"]))
+    if payload.uncategorized:
+        stmt = stmt.where(Transaction.category_id.is_(None))
+    page, total = [], 0
+    for tx, account_name, owner, category_name in db.execute(stmt.execution_options(yield_per=500)):
+        amount = f"{'-' if tx.amount_minor < 0 else ''}{abs(tx.amount_minor) // 100}.{abs(tx.amount_minor) % 100:02d}"
+        fields = [tx.description, tx.merchant or "", account_name or "Unknown", owner or "",
+                  category_name or "Uncategorized", tx.purchase_date.isoformat(),
+                  tx.posted_date.isoformat() if tx.posted_date else "", tx.kind, tx.spend_type,
+                  amount, tx.currency, tx.source, tx.event or ""]
+        fields = [value[:4096] for value in fields]
+        if compiled is not None:
+            matches = any(compiled.search(value) for value in fields)
+        elif terms:
+            text = " ".join(fields).casefold()
+            matches = all(term in text for term in terms)
+        else:
+            matches = True
+        if matches:
+            if payload.offset <= total < payload.offset + payload.limit:
+                page.append(tx)
+            total += 1
+    return envelope({"items": tx_dicts(page, db), "total": total,
+                     "offset": payload.offset, "limit": payload.limit}, request)
 
 
 @app.post("/api/v1/transactions", status_code=201)
@@ -751,16 +1245,41 @@ def add_transaction(payload: TransactionIn, request: Request, db: Session = Depe
     validate_tx(payload, db)
     tx = Transaction(**payload.model_dump(), source="manual", status="posted")
     apply_rules(tx, db)
+    # Explicit manual classification beats matching rules.
+    explicit = payload.model_fields_set & {"category_id", "spend_type", "kind", "event"}
+    for field in explicit:
+        setattr(tx, field, getattr(payload, field))
+    if explicit:
+        tx.rule_locked = True
+        tx.rule_reviewed = True
     db.add(tx)
     db.commit()
     return envelope(tx_dict(tx, db), request)
 
 
-@app.patch("/api/v1/transactions/{tx_id}")
-def update_transaction(tx_id: str, payload: TransactionPatch, request: Request, db: Session = Depends(db_session)):
+@app.delete("/api/v1/transactions/{tx_id}", status_code=204)
+def delete_transaction(tx_id: str, db: Session = Depends(db_session)):
+    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
     tx = db.get(Transaction, tx_id)
     if not tx:
         raise HTTPException(404, "Transaction not found")
+    if not is_manual_only(tx, db):
+        raise HTTPException(409, "Only manually added transactions can be deleted; imported/bank records are protected")
+    # Retain the row, allocations and recurring occurrence identity for recovery and replay safety.
+    tx.status = "deleted"
+    tx.rule_reviewed = True
+    tx.rule_locked = True
+    db.commit()
+
+
+@app.patch("/api/v1/transactions/{tx_id}")
+def update_transaction(tx_id: str, payload: TransactionPatch, request: Request, db: Session = Depends(db_session)):
+    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    tx = db.get(Transaction, tx_id)
+    if not tx:
+        raise HTTPException(404, "Transaction not found")
+    if tx.status == "deleted":
+        raise HTTPException(409, "This transaction was deleted; refresh the list")
     changes = payload.model_dump(exclude_unset=True)
     if "category_id" in changes and changes["category_id"] and not db.get(Category, changes["category_id"]):
         raise HTTPException(422, "Unknown category")
@@ -773,6 +1292,12 @@ def update_transaction(tx_id: str, payload: TransactionPatch, request: Request, 
         raise HTTPException(422, "Events are only valid for exceptional spending")
     for key, value in changes.items():
         setattr(tx, key, value)
+    if tx.spend_type == "regular":
+        tx.event = None
+    if tx.kind not in {"expense", "refund"}:
+        stale_allocation = db.scalar(select(Allocation).where(Allocation.transaction_id == tx.id))
+        if stale_allocation:
+            db.delete(stale_allocation)
     if any(key in changes for key in ("category_id", "spend_type", "kind")):
         tx.rule_reviewed = False
     tx.rule_locked = True
@@ -785,78 +1310,194 @@ def monthly_report(request: Request, month: str, basis: Literal["actual", "norma
     if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
         raise HTTPException(422, "month must be YYYY-MM")
     rows = db.scalars(select(Transaction).where(Transaction.status == "posted")).all()
+    allocations = {a.transaction_id: a for a in db.scalars(select(Allocation)).all()}
     idx = month_index(month)
+
     def report_month(tx: Transaction) -> str:
         basis_date = (tx.posted_date or tx.purchase_date) if tx.kind in {"income", "interest"} else tx.purchase_date
         return basis_date.strftime("%Y-%m")
+
     category_totals: dict[str, dict[str, int]] = {}
-    totals = {"regular": 0, "exceptional": 0, "income": 0}
+    income_minor = 0
     actual_by_type = {"regular": 0, "exceptional": 0}
+    normalized = {"regular": 0, "exceptional": 0}
+    month_tx_count = 0
     for tx in rows:
         txmonth = report_month(tx)
-        if txmonth == month:
+        in_month = txmonth == month
+        contributed = in_month
+        if in_month:
             if tx.kind in ("expense", "refund"):
                 contribution = -tx.amount_minor
                 actual_by_type[tx.spend_type] += contribution
                 actual_bucket = category_totals.setdefault(tx.category_id or "uncategorized", {"actual": 0, "normalized": 0})
                 actual_bucket["actual"] += contribution
-                actual_bucket["normalized"] += contribution
-                if tx.spend_type in totals:
-                    totals[tx.spend_type] += contribution
             elif tx.kind == "income":
-                totals["income"] += tx.amount_minor
-        allocation = db.scalar(select(Allocation).where(Allocation.transaction_id == tx.id))
-        if allocation and tx.kind in ("expense", "refund"):
-            start, stop = month_index(allocation.start_month), month_index(allocation.end_month_exclusive)
-            if start <= idx < stop:
-                shares = allocate(-tx.amount_minor, stop - start)
-                contribution = shares[idx - start]
-                totals[tx.spend_type] += contribution
+                income_minor += tx.amount_minor
+        if tx.kind in ("expense", "refund"):
+            allocation = allocations.get(tx.id)
+            if allocation:
+                start, stop = month_index(allocation.start_month), month_index(allocation.end_month_exclusive)
+                if start <= idx < stop:
+                    share = allocate(-tx.amount_minor, stop - start)[idx - start]
+                    normalized[tx.spend_type] += share
+                    bucket = category_totals.setdefault(tx.category_id or "uncategorized", {"actual": 0, "normalized": 0})
+                    bucket["normalized"] += share
+                    contributed = True
+            elif in_month:
+                contribution = -tx.amount_minor
+                normalized[tx.spend_type] += contribution
                 bucket = category_totals.setdefault(tx.category_id or "uncategorized", {"actual": 0, "normalized": 0})
                 bucket["normalized"] += contribution
-                if txmonth == month:
-                    bucket["normalized"] -= -tx.amount_minor
-    normalized = {"regular": 0, "exceptional": 0}
-    for tx in rows:
-        if tx.kind not in ("expense", "refund"):
-            continue
-        txmonth = report_month(tx)
-        allocation = db.scalar(select(Allocation).where(Allocation.transaction_id == tx.id))
-        amount = -tx.amount_minor
-        if txmonth == month:
-            normalized[tx.spend_type] += amount
-        if allocation:
-            start, stop = month_index(allocation.start_month), month_index(allocation.end_month_exclusive)
-            if start <= idx < stop:
-                normalized[tx.spend_type] += allocate(amount, stop-start)[idx-start]
-                if txmonth == month:
-                    normalized[tx.spend_type] -= amount
+        if contributed:
+            month_tx_count += 1
     report = {
         "month": month, "currency": "USD", "timezone": TIMEZONE,
         "actual": {"regular_minor": actual_by_type["regular"], "exceptional_minor": actual_by_type["exceptional"],
-                   "total_expense_minor": sum(actual_by_type.values()), "income_minor": totals["income"],
-                   "recorded_surplus_minor": totals["income"] - sum(actual_by_type.values())},
+                   "total_expense_minor": sum(actual_by_type.values()), "income_minor": income_minor,
+                   "recorded_surplus_minor": income_minor - sum(actual_by_type.values())},
         "normalized": {"regular_minor": normalized["regular"], "exceptional_minor": normalized["exceptional"],
                        "total_expense_minor": sum(normalized.values())},
         "basis": basis,
         "by_category": [{"category_id": key, "actual_minor": value["actual"], "normalized_minor": value["normalized"]}
                         for key, value in category_totals.items()],
-        "transactions": len(rows),
+        "transactions": month_tx_count,
     }
     return envelope(report, request)
 
 
+@app.get("/api/v1/reports/trends")
+def spending_trends(request: Request, end_month: str, months: int = 6,
+                    basis: Literal["actual", "normalized"] = "actual", db: Session = Depends(db_session)):
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", end_month) or end_month.startswith("0000"):
+        raise HTTPException(422, "end_month must be YYYY-MM with a positive year")
+    if not 1 <= months <= 12:
+        raise HTTPException(422, "months must be between 1 and 12")
+    stop = month_index(end_month) + 1
+    start = stop - months
+    if start < 12:
+        raise HTTPException(422, "Report range cannot precede year 0001")
+    month_names = [month_name(idx) for idx in range(start, stop)]
+    fields = ("regular_expense_minor", "exceptional_expense_minor", "regular_refund_minor",
+              "exceptional_refund_minor", "income_minor", "interest_minor", "transfer_in_minor", "transfer_out_minor")
+
+    def empty_points():
+        return [{"month": name, "record_count": 0, **dict.fromkeys(fields, 0)} for name in month_names]
+
+    points = empty_points()
+    by_category: dict[str, list[dict[str, Any]]] = {}
+    allocations = {a.transaction_id: a for a in db.scalars(select(Allocation)).all()}
+    # Read all eligible records, not the paginated transaction-list endpoint. A
+    # normalized contribution may come from a purchase outside the selected range.
+    rows = db.scalars(select(Transaction).where(Transaction.status == "posted")).all()
+    for tx in rows:
+        effective_date = (tx.posted_date or tx.purchase_date) if tx.kind in {"income", "interest"} else tx.purchase_date
+        idx = effective_date.year * 12 + effective_date.month - 1
+        if tx.kind in {"expense", "refund"}:
+            field = f"{tx.spend_type}_{tx.kind}_minor"
+            amount = -tx.amount_minor if tx.kind == "expense" else tx.amount_minor
+        elif tx.kind == "transfer":
+            field = "transfer_in_minor" if tx.amount_minor >= 0 else "transfer_out_minor"
+            amount = abs(tx.amount_minor)
+        elif tx.kind in {"income", "interest"}:
+            field, amount = f"{tx.kind}_minor", tx.amount_minor
+        else:
+            continue
+        if field not in fields:
+            continue
+        contributions = [(idx, amount)]
+        allocation = allocations.get(tx.id)
+        if basis == "normalized" and tx.kind in {"expense", "refund"} and allocation:
+            first, last = month_index(allocation.start_month), month_index(allocation.end_month_exclusive)
+            contributions = [(first + offset, share) for offset, share in enumerate(allocate(amount, last - first))]
+        for target, value in contributions:
+            if not start <= target < stop:
+                continue
+            category_key = tx.category_id or "uncategorized"
+            category_points = by_category.setdefault(category_key, empty_points())
+            for bucket in (points[target - start], category_points[target - start]):
+                bucket[field] += value
+                bucket["record_count"] += 1
+    category_names = {c.id: c.name for c in db.scalars(select(Category)).all()}
+    today = datetime.now(ZoneInfo(TIMEZONE)).date()
+    for point in points:
+        point["is_current_month"] = point["month"] == today.strftime("%Y-%m")
+        point["coverage"] = "unknown"
+    return envelope({
+        "currency": "USD", "timezone": TIMEZONE, "basis": basis,
+        "start_month": month_names[0], "end_month": end_month, "months": points,
+        "categories": [{"id": key, "name": category_names.get(key, "Uncategorized"), "months": values}
+                       for key, values in sorted(by_category.items(), key=lambda item: category_names.get(item[0], "Uncategorized"))],
+        "warnings": ["Recorded data only; bank-history coverage is unverified. Empty months are not proof of zero activity.",
+                     "Transfers are shown as gross inflows/outflows, never as income or spending; linked-account movements can appear on both sides."],
+    }, request)
+
+
+@app.get("/api/v1/reports/trends/items")
+def trend_items(request: Request, month: str, category_id: str,
+                basis: Literal["actual", "normalized"] = "actual",
+                regular: bool = True, exceptional: bool = True, refunds: bool = True,
+                offset: int = 0, limit: int = 100, db: Session = Depends(db_session)):
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month) or month.startswith("0000"):
+        raise HTTPException(422, "month must be YYYY-MM with a positive year")
+    if offset < 0 or not 1 <= limit <= 100:
+        raise HTTPException(422, "offset must be nonnegative and limit between 1 and 100")
+    target = month_index(month)
+    allocations = {a.transaction_id: a for a in db.scalars(select(Allocation)).all()}
+    stmt = select(Transaction).where(Transaction.status == "posted", Transaction.kind.in_(["expense", "refund"]))
+    stmt = stmt.where(Transaction.category_id.is_(None) if category_id == "uncategorized" else Transaction.category_id == category_id)
+    rows = db.scalars(stmt.order_by(Transaction.purchase_date.desc(), Transaction.id)).all()
+    matched: list[tuple[Transaction, int]] = []
+    for tx in rows:
+        if (tx.spend_type == "regular" and not regular) or (tx.spend_type == "exceptional" and not exceptional):
+            continue
+        if tx.kind == "refund" and not refunds:
+            continue
+        contribution = -tx.amount_minor
+        allocation = allocations.get(tx.id)
+        if basis == "normalized" and allocation:
+            first, last = month_index(allocation.start_month), month_index(allocation.end_month_exclusive)
+            if not first <= target < last:
+                continue
+            contribution = allocate(contribution, last - first)[target - first]
+        elif tx.purchase_date.strftime("%Y-%m") != month:
+            continue
+        matched.append((tx, contribution))
+    page_slice = matched[offset:offset + limit]
+    serialized = tx_dicts([tx for tx, _ in page_slice], db)
+    items = [{**row_dict, "contribution_minor": contribution}
+             for row_dict, (_, contribution) in zip(serialized, page_slice)]
+    return envelope({"items": items, "total": len(matched),
+                     "total_contribution_minor": sum(contribution for _, contribution in matched),
+                     "offset": offset, "limit": limit}, request)
+
+
 def suggested_rule_pattern(text: str) -> str:
     normalized = " ".join(text.casefold().split())[:500]
-    parts = []
+    parts: list[str] = []
+    length = 4  # Reserve for leading and trailing ".*"
     for part in re.split(r"(\d+)", normalized):
         if not part:
             continue
         if part.isdigit():
-            parts.append(r"\d+")
+            token = r"\d+"
+            if length + len(token) > 512:
+                break
+            parts.append(token)
+            length += len(token)
         else:
-            parts.append(re.escape(part).replace(r"\ ", r"\s+"))
-    return "^" + "".join(parts) + "$"
+            for ch in part:
+                escaped = r"\s+" if ch == " " else re.escape(ch)
+                if length + len(escaped) > 512:
+                    break
+                parts.append(escaped)
+                length += len(escaped)
+            else:
+                continue
+            break
+    # Keep the generated transaction signature, but allow surrounding merchant text.
+    # Rules use regex search too; explicit wildcards make the suggested intent clear in the UI.
+    return ".*" + "".join(parts) + ".*"
 
 
 @app.get("/api/v1/rules/suggestions")
@@ -865,13 +1506,16 @@ def get_rule_suggestions(request: Request, db: Session = Depends(db_session)):
         Transaction.status == "posted", Transaction.rule_locked.is_(True),
         Transaction.rule_reviewed.is_(False)
     ).order_by(Transaction.created_at.desc()).limit(100)).all()
+    category_ids = {tx.category_id for tx in rows if tx.category_id}
+    categories_map = ({c.id: c.name for c in db.scalars(select(Category).where(Category.id.in_(category_ids))).all()}
+                      if category_ids else {})
     suggestions = []
     for tx in rows:
-        category = db.get(Category, tx.category_id) if tx.category_id else None
         suggestions.append({
             "transaction_id": tx.id, "description": tx.description, "merchant": tx.merchant,
             "kind": tx.kind, "category_id": tx.category_id,
-            "category": category.name if category else "Uncategorized", "spend_type": tx.spend_type,
+            "category": categories_map.get(tx.category_id, "Uncategorized") if tx.category_id else "Uncategorized",
+            "spend_type": tx.spend_type,
             "suggested_pattern": suggested_rule_pattern(tx.description),
         })
     return envelope(suggestions, request)
@@ -973,13 +1617,15 @@ def delete_rule(rule_id: str, request: Request, db: Session = Depends(db_session
 
 @app.post("/api/v1/rules/apply")
 def run_rules(request: Request, db: Session = Depends(db_session)):
+    compiled_rules = load_compiled_rules(db)
     changed = 0
     rows = db.scalars(select(Transaction).where(Transaction.status == "posted")).all()
     for tx in rows:
-        before = (tx.category_id, tx.spend_type, tx.kind)
-        tx.rule_locked = False
-        apply_rules(tx, db)
-        changed += before != (tx.category_id, tx.spend_type, tx.kind)
+        if tx.source == "manual_recurring":
+            continue  # Scheduled payments retain their explicitly chosen classification.
+        before = (tx.category_id, tx.spend_type, tx.kind, tx.event)
+        apply_rules(tx, db, compiled_rules, force=True)
+        changed += before != (tx.category_id, tx.spend_type, tx.kind, tx.event)
     db.commit()
     return envelope({"changed": changed}, request)
 
@@ -1009,7 +1655,7 @@ def delete_allocation(tx_id: str, request: Request, db: Session = Depends(db_ses
     if allocation:
         db.delete(allocation)
         db.commit()
-    return {"status": "deleted"}
+    return envelope({"deleted": True}, request)
 
 
 @app.post("/api/v1/imports/csv", status_code=201)
@@ -1021,9 +1667,10 @@ async def import_csv(request: Request, file: UploadFile = File(...), account_id:
     if len(raw) > 10 * 1024 * 1024:
         raise HTTPException(413, "CSV exceeds 10 MiB")
     digest = hashlib.sha256(raw).hexdigest()
-    duplicate = db.scalar(select(ImportBatch).where(ImportBatch.file_hash == digest, ImportBatch.account_id == account_id))
+    duplicate = db.scalar(select(ImportBatch).where(
+        ImportBatch.file_hash == digest, ImportBatch.account_id == account_id, ImportBatch.state == "committed"))
     if duplicate:
-        raise HTTPException(409, "This exact file was already previewed or imported for this account")
+        raise HTTPException(409, "This exact file was already imported for this account")
     try:
         text = raw.decode("utf-8-sig")
         reader = csv.DictReader(io.StringIO(text))
@@ -1041,7 +1688,10 @@ async def import_csv(request: Request, file: UploadFile = File(...), account_id:
     candidates, errors = [], []
     for line, row in enumerate(rows, start=2):
         try:
-            txdate = date.fromisoformat((row.get(date_col) or "").strip()[:10])
+            raw_date_text = (row.get(date_col) or "").strip()
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:[T ].*)?", raw_date_text):
+                raise ValueError("invalid ISO date")
+            txdate = date.fromisoformat(raw_date_text[:10])
             amount_text = (row.get(amount_col) or "").replace("$", "").replace(",", "").strip()
             value = Decimal(amount_text)
             if amount_col.strip().casefold() == "amount_minor":
@@ -1060,12 +1710,10 @@ async def import_csv(request: Request, file: UploadFile = File(...), account_id:
             interest = bool(re.search(r"\b(interest|apy)\b", description_key))
             if account.kind == "credit_card":
                 kind = "transfer" if amount_minor > 0 and card_payment else ("expense" if amount_minor < 0 else "refund")
-                posted_date = None
             else:
                 kind = "transfer" if card_payment else ("interest" if amount_minor > 0 and interest else
                                                           "income" if amount_minor > 0 and payroll else
                                                           "expense" if amount_minor < 0 else "transfer")
-                posted_date = txdate if kind in {"income", "interest"} else None
             candidates.append({"row": line, "purchase_date": txdate.isoformat(), "amount_minor": amount_minor,
                                "description": description, "kind": kind})
         except (ValueError, InvalidOperation, TypeError) as exc:
@@ -1083,12 +1731,14 @@ async def import_csv(request: Request, file: UploadFile = File(...), account_id:
 
 @app.post("/api/v1/imports/{batch_id}/commit")
 def commit_import(batch_id: str, request: Request, db: Session = Depends(db_session)):
+    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
     batch = db.get(ImportBatch, batch_id)
     if not batch: raise HTTPException(404, "Import preview not found")
     if batch.state == "committed": raise HTTPException(409, "Import was already committed")
     candidates = json.loads(batch.rows_json)
     errors = json.loads(batch.errors_json)
     if errors: raise HTTPException(422, "Fix or remove invalid CSV rows before importing; no rows committed")
+    compiled_rules = load_compiled_rules(db)
     created = 0
     for item in candidates:
         txdate = date.fromisoformat(item["purchase_date"])
@@ -1096,7 +1746,7 @@ def commit_import(batch_id: str, request: Request, db: Session = Depends(db_sess
                          posted_date=txdate if item["kind"] in {"income", "interest"} else None,
                          description=item["description"], merchant=item["description"], kind=item["kind"],
                          spend_type="regular", source="csv", status="posted")
-        apply_rules(tx, db)
+        apply_rules(tx, db, compiled_rules)
         db.add(tx)
         created += 1
     batch.state = "committed"
@@ -1112,7 +1762,8 @@ def frontend(path: str):
         raise HTTPException(404, "Not found")
     if not index.exists():
         return JSONResponse({"status": "building", "message": "Clonarch frontend has not been built yet"}, status_code=503)
-    asset = (index.parent / path).resolve()
-    if path and asset.is_relative_to(index.parent) and asset.is_file():
+    dist_dir = index.parent.resolve()
+    asset = (dist_dir / path).resolve()
+    if path and asset.is_relative_to(dist_dir) and asset.is_file():
         return FileResponse(asset)
     return FileResponse(index)

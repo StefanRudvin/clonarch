@@ -18,6 +18,8 @@ This is the **target API contract**. The running 0.1 app implements only a subse
 
 ## 2. Common representations
 
+Implemented maintenance note (2026-10-29): owner-approved removal of a duplicate bank-only Chase Item preserved three unmatched posted records under the retained canonical checking account. These temporarily expose `source: "plaid_reconciled"` in transaction responses; all financial/report semantics are unchanged. An exact subsequent canonical-feed match can consume this marker back to `plaid` and add a provider alias without adding another transaction. This is a one-time, explicit maintenance workflow, not an automatic cross-account dedupe or a new HTTP disconnect endpoint. Prior imported copies were backed up before provider revocation/local cleanup.
+
 ### Transaction
 
 ```json
@@ -121,6 +123,46 @@ Bulk patches use the same mutable fields but no individual expected_version; pre
 
 CSV export protects spreadsheet users: quote normally and neutralize formula prefixes in textual fields; preserve true numeric amount columns. Use `Content-Disposition` with a server-selected safe filename. The export format is documented separately from bank-specific input mapping and can round-trip with an explicit Clonarch import mapping.
 
+### Implemented 0.1: all-month text/regex search (2026-10-30)
+
+POST `/transactions/search` is a **query-only** shipped endpoint; requires the existing same-origin session/Origin/CSRF protections, but no idempotency key. JSON body, rather than URL parameters, keeps merchant/pattern searches out of access-log URLs. No ledger writes, provider calls or persisted search history.
+
+Request: `{query:"", mode:"text"|"regex", hide_non_expenses:false, uncategorized:false, offset:0, limit:50}`. All optional with shown defaults. Query max 512 characters; offset nonnegative, limit 1–100; unknown fields rejected. Response: `{data:{items:[Transaction...], total, offset, limit}, meta:{request_id}}`. Page items use the existing implemented transaction representation, including `can_delete`, `recurring_id` and allocation details. Searches scan **all posted transactions across all months**, not the capped monthly `/transactions` response. Pending/removed/deleted records are excluded. Results sort by purchase date descending, then ID; count includes all matches before pagination. Hide-non-expenses excludes transfer/income/interest; uncategorized requires a null category.
+
+Plain text is case-insensitive, ANDs whitespace-separated substring terms across searchable fields. Regex uses the installed linear-time RE2 engine, case-insensitive substring search against each field independently; anchors apply to individual fields, not a concatenated whole row. No `.*` wrappers needed for keywords, no slash delimiters required. Regex input is not casefolded/rewritten. Empty query shows all eligible records; whitespace-only plain text also shows all. Invalid/unsupported RE2 syntax returns a safe 422 message without echoing the pattern (lookaround/backreferences unsupported). Pattern memory and per-field input are bounded.
+
+Fields: description, merchant, account name/owner, category name (or Uncategorized), purchase/posted ISO dates, kind, spending type, signed decimal USD amount, currency, source and exceptional event label. Amount text is generated with integer arithmetic (`-123.45`), never float rounding. One SQLite read snapshot covers match/count/page serialization. Streaming scan with bounded page results, not a search index; cross-request offset pages are not snapshot-bound and can shift after concurrent edits/imports.
+
+The **Search** tab is independent of the month picker and shows full year/date, 50-row pages, count, retry/errors, text/regex controls and the two server-side list filters. Results share the existing inline category/spend-type/kind editors, allocation dialog and manual-only Delete confirmation. Edits use existing PATCH `/transactions/{id}` and classification locks; they are single-row changes, not bulk operations or recurring-template edits. Results/reports refresh after edits, including removal of rows that no longer match. Financial amount/date/source editing is not added by this view. Other list views retain their loaded-month plain-text search.
+
+### Implemented 0.1: deleting manual transactions (2026-10-29)
+
+DELETE `/transactions/{id}` is now shipped: returns **204 with no body**, 404 for unknown IDs, 409 for imported/Plaid/other non-manual sources. Requires the existing same-origin session/Origin/CSRF protections. This current route does not require an `expected_version` or idempotency header (unlike the target contract above); repeated deletion of the same retained manual row is safe and returns 204.
+
+Transaction responses include `can_delete:boolean`. Only `source=manual` or `source=manual_recurring` records **without any Plaid transaction-source alias** are eligible. A manually edited bank/import row is still not deletable. Both recent/full transaction lists show a confirmation-protected Delete action only for eligible rows.
+
+Deletion retains the financial row and its metadata with `status=deleted`, locks/reviews it, and removes it from posted transaction lists, rule suggestions, actual/smoothed monthly totals, Trends and drill-downs. Allocations remain attached but contribute nothing while the source is deleted. No physical purge, general audit log, undo or restore endpoint is implemented. PATCH of a deleted transaction returns 409; update/delete are serialized with SQLite immediate write transactions.
+
+For a monthly manual payment, only the selected occurrence is deleted: the recurring template, other payments and future generation are unchanged. The permanent occurrence-to-transaction reference remains so catch-up/restarts/replays cannot recreate that payment. Use the separate Stop payment control to stop future recurrence.
+
+### Implemented 0.1: monthly manual expenses (2026-10-29)
+
+These routes are **shipped**, unlike the broader target ledger contract above. Amounts are negative integer USD cents, between -100,000,000,000 and -1; non-expense kinds/currencies are not accepted. Same-origin Origin/session/CSRF protections apply.
+
+| Method/path | Request | Result / behavior |
+|---|---|---|
+| GET `/recurring-expenses` | — | Array of active, ended and stopped monthly payment templates. Query-only; does not generate ledger entries. |
+| POST `/recurring-expenses` | `{account_id, amount_minor, description, category_id?, spend_type:"regular"|"exceptional", start_date, end_date?}` plus required UUID `Idempotency-Key` header | 201 template, immediately backfills dates due through Eastern today. Same key/canonical payload returns existing template; changed payload with that key returns 409. No duplicate creation on retries. |
+| PATCH `/recurring-expenses/{id}` | `{expected_version, amount_minor?, description?, category_id?, spend_type?, end_date?, active?:false}` | 200 updated template; 404 unknown, 409 stale/stopped/ended. Materializes already-due dates using the old template before applying future-only changes. Setting `active:false` permanently stops future payments but retains existing history. |
+
+Template response: `{id, version, account_id, account_name, amount_minor, currency:"USD", kind:"expense", description, category_id, category, spend_type, start_date, end_date, next_date, active}`. `next_date:null` when ended/stopped. Omitted category/null means Uncategorized; explicit manual classification wins over rules. `start_date` is inclusive, bounded 1900-01-01 through 9998-12-31; end date inclusive and not before start. PATCH end dates cannot precede today/start; null clears an end date on a still-running template. Start date/account cannot be edited; stop and create a new schedule instead. Other unknown fields are rejected. Description is trimmed, nonblank, max 500 characters. Amounts must be JSON integers, not strings/floats.
+
+Each due date becomes a posted `expense` with `source:"manual_recurring"`, `date_provenance:"manual_purchase"`, and purchase/posted dates set to that due date. Transaction responses now include nullable `recurring_id`. These are **owner-authorized assumed payments**, not bank-confirmed settlements or future projections. They contribute once in monthly reports, Trends and transaction drill-downs, using the chosen category/spend type. The explicit Apply rules action skips these payments. Editing an individual payment does not change the template or other occurrences.
+
+Monthly dates retain the original day, clipped to the last valid day in shorter months (Jan 31 → Feb 28/29 → Mar 31). No weekend/holiday shift. Startup and an in-process 60-second worker catch up due dates; future dates are never materialized early, even when a future report is requested. No Plaid or other provider calls. Occurrence uniqueness plus SQLite `BEGIN IMMEDIATE` serializes generation/create/edit/stop and makes occurrence+cursor writes atomic. This is not the general durable job system described elsewhere in this target contract.
+
+The UI can also create an unconnected manual account using the existing implemented POST `/accounts` body `{name, owner?, kind:"other"}`. This is different from the target account schema above and does not initiate Plaid. These schedules are not automatically matched/deduplicated against imports or bank feeds; don't enter the same spending twice. Rule JSON backups do not include these schedules.
+
 ## 6. Rules and reclassification
 
 ### RuleDefinition
@@ -199,6 +241,27 @@ Official docs support normal web popup OAuth without redirect_uri: test standalo
 Retries use a safe classified policy: bounded exponential backoff on rate limits/transient network errors, no retries for invalid credentials until reauth. Sync result contains added/modified/removed/pending-reconciled/issue counts and last successful completion; no raw provider records.
 
 ## 9. Monthly reports, coverage and pay planning
+
+### Shipped multi-month dashboard (0.1)
+
+`GET /api/v1/reports/trends?end_month=YYYY-MM&months=6&basis=actual` is implemented. This is distinct from the future `/reports/trend` contract below.
+
+- `end_month` is inclusive; `months` is 1–12 (default 6); `basis` is `actual` (default) or `normalized`. Invalid range/month/basis returns 422.
+- Standard envelope; data contains `currency`, `timezone`, `basis`, `start_month`, `end_month`, `months`, `categories`, and `warnings`.
+- Each chronological month has `month`, `record_count`, `regular_expense_minor`, `exceptional_expense_minor`, `regular_refund_minor`, `exceptional_refund_minor`, `income_minor`, `interest_minor`, `transfer_in_minor`, and `transfer_out_minor`. Expenses and refunds are separate expenditure/refund magnitudes; net spending is expense minus refund. Income/interest retain their ledger sign; transfer sides are separate gross magnitudes, never mixed into spending/income.
+- Month points also include `is_current_month` and `coverage: "unknown"`. Empty buckets are recorded zero, not proof of complete history; no complete-month averages are calculated. `record_count` counts contributing posted sources in the selected basis, including allocation contributions.
+- `categories` contains `{id, name, months}` with the same aligned monthly amounts (no coverage/current fields). Null category is explicitly `id: "uncategorized"`. Category amounts reconcile to monthly totals.
+- All posted records are aggregated, independent of transaction-list pagination. Pending/removed rows are excluded. Expense/refund dates use purchase date; income/interest use posted date with purchase fallback. Transfers use purchase date.
+- Normalized basis replaces allocated expense/refund purchases with exact-cent shares over their chosen months, including purchases outside the report window. Income, interest and transfers always stay actual. No ledger mutation, provider calls, or source descriptions returned.
+- UI: 3/6/12-month selector ending on the page's month picker; large Regular/Exceptional/Refunds/Income/Interest/Transfers switches. Income and net spending bars are default; interest/transfers are optional separate series. Category multi-selection filters only the category spending section, following Regular/Exceptional/Refunds. Date range and basis apply to both sections. Income minus smoothed spending is explicitly not actual surplus or bank balance. Older single-month cards below are unfiltered and labeled accordingly.
+
+### Shipped trend category drill-down (0.1)
+
+`GET /api/v1/reports/trends/items?month=YYYY-MM&category_id=ID&basis=actual` returns a read-only list matching a clicked category/month. `category_id=uncategorized` matches null categories. `regular`, `exceptional`, `refunds` are boolean filters (all default true). `basis` is actual or normalized; normalized returns exact-cent contributions including purchases outside the month. Posted expenses/refunds only; income/interest/transfers/pending/removed excluded. Invalid month/basis/pagination returns 422.
+
+Standard envelope data: `{items, total, total_contribution_minor, offset, limit}`; each item has shipped transaction fields plus `contribution_minor` (positive expense, negative refund). Original `amount_minor` retains its signed ledger value. Offset pagination defaults 0/100, max limit 100; total contribution covers every matching item, not just the page. Both charts open the same paginated detail dialog; ledger changes between pages are not snapshot-isolated. No mutation or provider calls.
+
+### Target reports/coverage API
 
 | Method/path | Request | Result / behavior |
 |---|---|---|

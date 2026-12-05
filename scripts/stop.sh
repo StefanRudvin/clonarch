@@ -10,6 +10,10 @@ if kill -0 "$PID" 2>/dev/null; then
     kill -0 "$PID" 2>/dev/null || break
     sleep 1
   done
+  if kill -0 "$PID" 2>/dev/null; then
+    echo "Clonarch (PID $PID) did not exit within 20 seconds; PID file kept" >&2
+    exit 1
+  fi
 fi
 rm -f "$PIDFILE"
 echo "Clonarch stopped"

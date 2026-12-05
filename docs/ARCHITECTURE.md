@@ -136,7 +136,25 @@ Deduplication:
 - Cross-source import/Plaid overlap is reviewed. Explicit “match existing” attaches a source reference, preserving user edits; never auto-merge solely on amount/date or across accounts.
 - Commit persists the user's selected per-row decisions, checks for new conflicts, and is idempotent. No partial financial write on a fatal conflict; report row-level errors for correction.
 
-Manual form supports expenses, refunds, income, and transfers. Create an appropriate cash/manual account if needed. Editing a synced amount/date is an override with provenance, not a mutation of the provider record. The delete API soft-deletes manual-only records (audit retained); hide/exclude imported or synced rows instead. No manual splitting in v1.
+Manual form supports expenses, refunds, income, and transfers. Create an appropriate cash/manual account if needed. Editing a synced amount/date is an override with provenance, not a mutation of the provider record. The implemented delete API soft-deletes manual-only records via `status=deleted` (original row/metadata retained, no general audit/undo implementation yet); imported/synced records cannot be deleted through this route. Both transaction lists have confirmation-protected Delete actions based on server-derived `can_delete`. For monthly manual payments the occurrence reference remains, so deleting one payment neither changes its schedule nor permits catch-up to recreate it. No manual splitting in v1.
+
+### Implemented monthly manual spending (2026-10-29)
+
+Owner requested repeating monthly spending on accounts not connected to Plaid, starting from a chosen date with amount/category/spend type. The manual form now supports this plus creation of an unconnected manual account. This is **distinct from** advisory recurring hints, annual-bill normalization and expected-income planning.
+
+The owner authorizes an assumed monthly expense: due dates through Eastern today become ordinary posted spending, with clear manual-recurring provenance. Future payments do not enter actual/normalized reports early. An optional inclusive end date bounds recurrence. Original-day anchoring clips short months and returns to the original day afterward; no holiday shift. Backfill from a past start date is explicit in the form. These manually asserted expenses are not evidence of bank settlement; the owner must stop/edit the schedule or correct individual occurrences if payments change.
+
+Templates and permanent occurrence identities live in two new tables (DATA_MODEL.md). A persisted cursor, unique `(schedule, date)` identity and SQLite immediate write transactions protect retries, concurrent generation, app restarts and downtime catch-up. Monthly generation, template creation and edit/stop are local database operations, never Plaid/model calls. Explicit category/kind/spend-type decisions bypass rule classification; source refreshes do not touch these manual records. No automatic import/Plaid deduplication is claimed.
+
+Implementation exception to the eventual worker architecture: the current single Uvicorn process owns one dedicated 60-second local recurrence thread, stopped/joined by lifespan shutdown, plus synchronous startup catch-up. No new worker package, service or timer was installed. It uses a fresh DB session per tick; database failures are logged without financial statement/parameter details and retried next tick. The DB lock/uniqueness also prevents duplicate materialization across overlapping callers. It is not the general durable job queue. Reports/GETs remain query-only; reload the UI to see newly generated payments.
+
+Template edits affect only future dates; already-due dates first use the old template. Stop retains all already-due payments and does not alter history. Category/type edits on an individual transaction do not alter the template. Account/start date are immutable; stop and create a replacement if needed. The API is documented in API.md.
+
+### Implemented all-month search (2026-10-30)
+
+A separate Search tab queries all posted transactions without the selected month's 250-row cap. A query-only POST `/transactions/search` uses body-based input (not access-log URL queries), case-insensitive multi-term text or bounded linear-time RE2 regex, server-side hide/uncategorized filters, exact count and 50-row UI pages. It matches current ledger/account/category values, never provider secrets or raw provider payloads. No schema/index/worker/provider change; a streamed read scan and one per-request SQLite snapshot cover matching/count/page serialization. Offset pages can shift across requests when data changes; this is not the proposed revision-bound cursor system.
+
+The shared transaction list component serves Overview, Transactions and Search, keeping single-record category/spend-type/kind editing, allocation controls, manual Delete protection, inline pending/error states and refresh behavior aligned. Search shows full dates and current source, hides the irrelevant month picker, and keeps its active query after changes. It does not add bulk edits, financial/source editing, search persistence, account linking or automatic rule creation.
 
 ## 7. Plaid integration
 

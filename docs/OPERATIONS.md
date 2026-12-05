@@ -2,15 +2,15 @@
 
 ## 1. Current state and approvals
 
-Owner confirmed **this VM** and approved project-local installations plus startup. The running app is at `http://192.168.105.10:8787`; current code/dependencies/data are in this project. Installed scope and paths are recorded in [INSTALLATION_PROPOSAL.md](INSTALLATION_PROPOSAL.md). No system Python/Node/global package or shell startup changes. No firewall edits, boot units, router changes or public listeners.
+Owner confirmed **this VM** and approved project-local installations plus startup. The app is at `http://192.168.105.10:8787`; current code/dependencies/data are in this project. Installed scope and paths are recorded in [INSTALLATION_PROPOSAL.md](INSTALLATION_PROPOSAL.md). No system Python/Node/global package or shell startup changes. A user-level systemd boot service was explicitly approved and enabled on 2026-10-29. No firewall edits, router changes or public listeners.
 
 Still separate approvals/conditions:
 1. **Added installations/upgrades:** ask before adding tools/dependencies outside the exact approved project-local list. A later Codex login is performed by the owner; no token collection in chat.
 2. **Execution/integration:** live Plaid/Codex calls and sending real merchant data need integration readiness/secure config; owner intends Plaid authorization later. No actual provider calls have been made.
-3. **Additional deployment/network changes:** reboot-persistent service, firewall/router, and access changes beyond the present explicitly bound listener require scoped authorization.
+3. **Additional deployment/network changes:** firewall/router and access changes beyond the present explicitly bound listener require scoped authorization. The approved user-level boot service does not change the listener or network boundary.
 4. **Backup:** destination, schedule/retention and encryption-key recovery location. No backups configured.
 
-The ordinary Clonarch process is running as user rudi, bound explicitly to `192.168.105.10:8787`. Start/stop commands are in IMPLEMENTATION_STATUS.md.
+Clonarch runs as user `rudi`, bound explicitly to `192.168.105.10:8787`, under `clonarch.service` in the user systemd manager. User lingering was already enabled, so the service can start at boot without an interactive login. Use `systemctl --user status|restart|stop|start clonarch.service`; logs append to the private `var/server.log`.
 
 ## 2. What LAN-only means
 
@@ -68,6 +68,10 @@ Proposed runtime layout (configurable, outside publicly served directories):
 
 ## 5. Worker and scheduling
 
+**Implemented local recurrence (2026-10-29):** the existing single-worker web service now owns one 60-second local thread for manual monthly expenses, plus startup catch-up. No additional service/timer/package was installed. Persisted templates/cursors and unique occurrence identities serialize through SQLite `BEGIN IMMEDIATE`; only dates through Eastern today generate assumed manual posted expenses. Edits affect future payments; stopping retains payments already due. These operations make no external calls. Refresh the UI to see payments generated since page load. General durable jobs/Plaid scheduling below remain target design, not claims of shipped functionality. See API.md and DATA_MODEL.md.
+
+A private verified SQLite online backup was taken before deploying the new tables: `var/backups/before-monthly-manual-20261029T162805Z.sqlite3` (0600). It contains sensitive financial data/credentials and must never be committed/uploaded. Rule-only GitHub backups do not include recurring templates, occurrences or transaction history; no automated full-database/off-VM backup is configured.
+
 - One worker initially, durable DB queue, lease-based claims with renewal and expiry. External calls are outside write transactions.
 - Per-Item sync lease plus generation check. Retry only safe operations; atomically apply data/cursor. A killed process resumes/retries without duplicate financial writes.
 - Scheduler runs once, generates deduplicated jobs, and handles clock skew/restarts. Poll initial transactions_update_status with bounded backoff, then proposed sync every six hours with jitter after dashboard/quotas reviewed; omit public webhook. Trial currently includes Refresh, but no Refresh/add-on calls until explicitly enabled.
@@ -100,7 +104,7 @@ Proposed after approval: daily encrypted consistent backups, seven daily plus fo
 - Listener: owner permits port selection; proposed HTTP 192.168.105.10:8787. Not started. No wildcard/IPv6/public listener or network config changes.
 - Relevant existing proxies/port forwards verified:
 - Software install approval (packages, paths, date):
-- Service/startup/firewall approval and rollback:
+- Service/startup/firewall approval and rollback: owner explicitly approved Clonarch boot/restart service on 2026-10-29. User unit: `/home/rudi/.config/systemd/user/clonarch.service`; enabled under `default.target`. Rollback: `systemctl --user disable --now clonarch.service`, then remove the unit and run `systemctl --user daemon-reload`. No firewall/router changes.
 - Plaid environment / production entitlement / cost verification date:
 - AI provider/data/budget approval (if any):
 - Data/config/key paths and permissions verified:

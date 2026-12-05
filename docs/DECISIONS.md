@@ -26,6 +26,27 @@ Status: **Required/Confirmed** = owner instruction/answer; **Proposed** = recomm
 | D18 | Unresolved | Secure credential setup, CLI isolation/limits, exact CSV headers, annual allocation default periods, backups and unverified network routing. |
 | D19 | Verified docs / proposed | Standard desktop/mobile web OAuth supports popup flow without redirect_uri. Try standalone Safari first; supplied production redirect URI must be HTTPS. No public callback workaround. |
 | D20 | Confirmed | Add `interest` as a distinct transaction kind, separate from transfer and income totals. Add a shared hide toggle in both transaction-list views for transfer, income and interest; refunds/expenses remain visible. |
+| D21 | Confirmed / implemented defaults | Multi-month income/spending bar charts with large transaction-type switches and category-over-time filtering. Default six months inclusive of selected month, 3/6/12 options; income/net spending shown by default, transfers/interest opt-in separate series. Category section filters spending independently; never reclassifies data. Actual vs smoothed follows page basis, history completeness remains unknown. |
+
+2026-10-28 owner follow-up: place the multi-month dashboard, charts and type/category filters in a dedicated **Trends** tab, not Overview. Both tabs use the shared selected month and Actual/Smoothed basis; Overview keeps the existing monthly workflows.
+
+Owner follow-up: category segments on both Trends charts open a read-only transaction drill-down matching the clicked month/category, spending filters and Actual/Smoothed basis; normalized contributions must include off-month source purchases and reconcile in integer cents.
+
+## Monthly manual payments — 2026-10-29
+
+- **Owner confirmed:** manual transaction entry must support recurring monthly spending starting on a selected date, with amount/category and other spending classification, for accounts not connected through Plaid.
+- **Implemented defaults:** optional inclusive end date; chosen day clipped for short months without permanently drifting; due dates through Eastern today are assumed posted manual expenses, not bank-confirmed charges. Future dates do not count early. Startup/60-second local worker catches up after downtime. Edit changes future template values; stop retains payments already due. An individual transaction edit does not change the template. Account/start-date changes require a replacement schedule. Clear backfill/assumed-payment/duplicate-feed warnings in UI. No provider calls or new dependencies.
+- Rule-only GitHub backup approval does not authorize uploading recurring schedules, amounts or transactions; these remain private in the local database/backups.
+
+## Manual transaction deletion — 2026-10-29
+
+Owner requested Delete in the transaction list for manually added transactions. Implemented confirmation-protected single-record soft deletion in both lists. Imported/bank-sourced records remain protected even after manual edits. Monthly manual payment deletion affects only the selected occurrence, not its recurring schedule or future payments; the retained occurrence identity prevents re-creation. Original rows/metadata are retained privately, excluded from reports, with no undo UI or full audit implementation claimed.
+
+## Search across all months — 2026-10-30
+
+- **Owner confirmed:** add a view called Search that searches across all months, supports regex and allows transaction changes.
+- **Implemented defaults:** independent of selected month; posted records only (pending/removed/deleted excluded), plain multi-term text by default, case-insensitive RE2 regex as an option, 50-row pages with full dates and exact match count. Individual category/spend-type/kind edits, allocation controls and protected manual-only deletion reuse existing behavior. No bulk operations or new amount/date/source editing.
+- Read-only POST body avoids putting search terms into access-log URLs; existing CSRF/Origin/Host boundary stays intact. No search history stored, schema changes, new dependencies, provider calls or additional service/listener.
 
 ## Revision notes
 

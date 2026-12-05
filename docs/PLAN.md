@@ -57,6 +57,14 @@ Exit/tests:
 - Concurrent edits return 409; stale cursors refresh safely; manual field locks/reset-to-default work.
 - iPad-sized viewport handles month selection, list, edits and form without hover-only controls.
 
+### Implemented follow-up: monthly manual payments (2026-10-29)
+
+Owner requested recurring manual expenses on unconnected accounts. Implemented separate persisted templates + unique occurrence identities, form amount/category/spend type/start/end controls, unconnected account creation, future-only edit/stop controls and transaction provenance. Ordinary due expenses feed existing monthly/Trends reports. Single-process local worker catches up each minute/startup; no future actual spending or new dependency/service/provider integration. API/schema/semantics are recorded in API.md, DATA_MODEL.md and ARCHITECTURE.md; verification/deployment in HANDOFF.md. General job/migration/audit/duplicate-review phases remain incomplete.
+
+### Implemented follow-up: Search across all months (2026-10-30)
+
+Dedicated Search tab with a read-only server-side text/RE2 endpoint, all-month matching/counts/pagination, shared inline classification/allocation/manual-delete controls, invalid-pattern/error/retry handling and full dates. Search does not use the capped monthly result set. Current implementation is a streamed scan with per-request snapshot and offset pages, not the eventual indexed/revision-bound cursor/bulk-edit system. No new dependencies or provider operations. Contract and verification: API.md, ARCHITECTURE.md and HANDOFF.md.
+
 ## Phase 3 — Safe CSV imports, source reconciliation and export
 
 Tasks:
