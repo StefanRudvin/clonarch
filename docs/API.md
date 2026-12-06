@@ -200,6 +200,15 @@ Actions: any nonempty subset of `category_id` (nullable), `spend_type`, `event_i
 
 A preview returns `{id, type, expires_at, ledger_revision, rule_set_version, matched_count, changed_count, locked_count, invalid_count, sample, can_apply}`. Proposed expiry 30 minutes. Invalid matched rows block whole apply until resolved or filtered out; no undisclosed partial success. Draft previews cannot be applied. Apply validates before queueing and again in atomic commit, so later concurrent writes can fail the job safely. Rule editing and history application are deliberately separate actions.
 
+### Shipped AI-suggested rules inbox & auto-apply (0.1)
+
+- `GET /api/v1/ai-suggestions?status=pending|approved|dismissed|all` (default `pending`): lists proposals ordered newest-first with live `match_uncategorized_count`, `match_same_category_count`, `conflict_count`, and up to 5 `sample_transactions`.
+- `POST /api/v1/ai-suggestions`: submits a proposal `{name, pattern, category_id?, spend_type?, kind?, rationale?, confidence?, sample_transaction_ids?, source_model?}`. Validates RE2 syntax and active category; returns `409` if an active rule or pending/dismissed proposal with the same case-folded pattern already exists.
+- `POST /api/v1/ai-suggestions/{id}/approve`: accepts optional overrides (`{name?, pattern?, category_id?, spend_type?, kind?}`), creates the active `Rule`, automatically applies it to matching posted non-`manual_recurring` history, and returns `{suggestion_id, rule_id, changed}`.
+- `POST /api/v1/ai-suggestions/approve-all`: atomically approves all pending proposals, creates their rules, applies them to matching posted history, and returns `{approved, changed}`.
+- `POST /api/v1/ai-suggestions/{id}/dismiss`: marks a proposal `dismissed` so scheduled runs will not re-propose the same pattern.
+- Shipped rule creation/editing (`POST /api/v1/rules`, `PATCH /api/v1/rules/{id}`, `POST /api/v1/rules/suggestions/{tx_id}/create`) now also automatically applies the rule to matching posted non-`manual_recurring` history and includes `changed` in the response payload.
+
 ## 7. CSV imports
 
 | Method/path | Request | Result / behavior |

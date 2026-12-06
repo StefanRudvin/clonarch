@@ -151,8 +151,18 @@ it('recovers from an emptied final page after records change', async () => {
 });
 
 it('retains monthly-list local search and filters after shared-list extraction', () => {
-  render(<TransactionList rows={[row, { ...row, id: 'other', merchant: null, description: 'Other payment', kind: 'income', category_id: null }, { ...row, id: 'ref', merchant: null, description: 'Store refund', kind: 'refund', amount_minor: 500 }]} categories={categories} onUpdate={vi.fn()} onAllocate={vi.fn()} onDelete={vi.fn()}/>);
+  const rows = [
+    row,
+    { ...row, id: 'other', merchant: null, description: 'Other payment', kind: 'income', category_id: null },
+    { ...row, id: 'ref', merchant: null, description: 'Store refund', kind: 'refund', amount_minor: 500 },
+  ];
+  const { rerender } = render(<TransactionList rows={rows} categories={categories} onUpdate={vi.fn()} onAllocate={vi.fn()} onDelete={vi.fn()}/>);
   expect(screen.getAllByRole('button', { name: 'Spread bill' })).toHaveLength(2);
+  rerender(<TransactionList rows={rows} categories={categories} expensesOnly onUpdate={vi.fn()} onAllocate={vi.fn()} onDelete={vi.fn()}/>);
+  expect(screen.getByText('CAVA')).toBeTruthy();
+  expect(screen.queryByText('Store refund')).toBeNull();
+  expect(screen.queryByText('Other payment')).toBeNull();
+  rerender(<TransactionList rows={rows} categories={categories} onUpdate={vi.fn()} onAllocate={vi.fn()} onDelete={vi.fn()}/>);
   fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'cava' } });
   expect(screen.queryByText('Other payment')).toBeNull();
   expect(screen.getByText('CAVA')).toBeTruthy();

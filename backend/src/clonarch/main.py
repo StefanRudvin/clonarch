@@ -198,6 +198,25 @@ class Rule(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
+class AIRuleSuggestion(Base):
+    __tablename__ = "ai_rule_suggestions"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    fingerprint: Mapped[str] = mapped_column(String(64), index=True)
+    name: Mapped[str] = mapped_column(String(120))
+    pattern: Mapped[str] = mapped_column(String(512))
+    category_id: Mapped[str | None] = mapped_column(ForeignKey("categories.id"), nullable=True)
+    spend_type: Mapped[str] = mapped_column(String(20), default="regular")
+    kind: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    rationale: Mapped[str] = mapped_column(String(500), default="")
+    confidence: Mapped[str] = mapped_column(String(20), default="high")
+    sample_tx_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    source_model: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
+    created_rule_id: Mapped[str | None] = mapped_column(ForeignKey("rules.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 class Allocation(Base):
     __tablename__ = "allocations"
     id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -438,6 +457,69 @@ class RuleFromTransactionIn(BaseModel):
             compile_re2(value)
         except Exception as exc:
             raise ValueError("Unsupported or invalid RE2 expression") from exc
+        return value
+
+
+class AISuggestionIn(BaseModel):
+    model_config = {"extra": "forbid"}
+    name: str = Field(min_length=1, max_length=120)
+    pattern: str = Field(min_length=1, max_length=512)
+    category_id: str | None = None
+    spend_type: Literal["regular", "exceptional"] = "regular"
+    kind: Literal["expense", "refund", "income", "transfer", "interest"] | None = None
+    rationale: str = Field(default="", max_length=500)
+    confidence: Literal["high", "medium"] = "high"
+    sample_transaction_ids: list[str] = Field(default_factory=list, max_length=25)
+    source_model: str | None = Field(default=None, max_length=80)
+
+    @field_validator("name")
+    @classmethod
+    def trim_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Suggestion name cannot be blank")
+        return value
+
+    @field_validator("rationale")
+    @classmethod
+    def trim_rationale(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("pattern")
+    @classmethod
+    def safe_pattern(cls, value: str) -> str:
+        try:
+            compile_re2(value)
+        except Exception as exc:
+            raise ValueError("Unsupported or invalid RE2 expression") from exc
+        return value
+
+
+class AISuggestionApproveIn(BaseModel):
+    model_config = {"extra": "forbid"}
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    pattern: str | None = Field(default=None, min_length=1, max_length=512)
+    category_id: str | None = None
+    spend_type: Literal["regular", "exceptional"] | None = None
+    kind: Literal["expense", "refund", "income", "transfer", "interest"] | None = None
+
+    @field_validator("name")
+    @classmethod
+    def trim_name(cls, value: str | None) -> str | None:
+        if value is not None:
+            value = value.strip()
+            if not value:
+                raise ValueError("Rule name cannot be blank")
+        return value
+
+    @field_validator("pattern")
+    @classmethod
+    def safe_pattern(cls, value: str | None) -> str | None:
+        if value is not None:
+            try:
+                compile_re2(value)
+            except Exception as exc:
+                raise ValueError("Unsupported or invalid RE2 expression") from exc
         return value
 
 
@@ -713,6 +795,8 @@ async def lifespan(_: FastAPI):
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_transactions_category_id ON transactions (category_id)")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_plaid_tx_sources_transaction_id ON plaid_transaction_sources (transaction_id)")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_recurring_expenses_active_next_date ON recurring_expenses (active, next_date)")
+        conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_ai_rule_suggestions_status_created ON ai_rule_suggestions (status, created_at)")
+        conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_ai_rule_suggestions_fingerprint ON ai_rule_suggestions (fingerprint)")
     with SessionLocal() as db:
         seed(db)
     catch_up_recurring()
@@ -1521,6 +1605,230 @@ def get_rule_suggestions(request: Request, db: Session = Depends(db_session)):
     return envelope(suggestions, request)
 
 
+def apply_rules_batch_to_history(compiled_rules: list[tuple[Rule, Any]], db: Session) -> int:
+    if not compiled_rules:
+        return 0
+    changed = 0
+    rows = db.scalars(select(Transaction).where(Transaction.status == "posted")).all()
+    for tx in rows:
+        if tx.source == "manual_recurring":
+            continue  # Scheduled payments retain their explicitly chosen classification.
+        before = (tx.category_id, tx.spend_type, tx.kind, tx.event)
+        apply_rules(tx, db, compiled_rules, force=True)
+        changed += before != (tx.category_id, tx.spend_type, tx.kind, tx.event)
+    return changed
+
+
+def apply_single_rule_to_history(rule: Rule, db: Session) -> int:
+    if not rule.enabled:
+        return 0
+    return apply_rules_batch_to_history([(rule, compile_re2(rule.pattern))], db)
+
+
+def suggestion_fingerprint(pattern: str) -> str:
+    return hashlib.sha256(pattern.strip().casefold().encode("utf-8")).hexdigest()
+
+
+def serialize_ai_suggestions(rows: list[AIRuleSuggestion], db: Session, *, include_matches: bool = True) -> list[dict[str, Any]]:
+    if not rows:
+        return []
+    categories_map = {c.id: c.name for c in db.scalars(select(Category)).all()}
+    accounts_map = {a.id: a.name for a in db.scalars(select(Account)).all()}
+    posted_txs: list[Transaction] = []
+    tx_by_id: dict[str, Transaction] = {}
+    if include_matches:
+        posted_txs = db.scalars(select(Transaction).where(
+            Transaction.status == "posted").order_by(Transaction.purchase_date.desc(), Transaction.id)).all()
+        tx_by_id = {tx.id: tx for tx in posted_txs}
+    items = []
+    for s in rows:
+        uncat_count = same_count = conflict_count = 0
+        sample_txs: list[Transaction] = []
+        seen_ids: set[str] = set()
+        if include_matches:
+            try:
+                raw_ids = json.loads(s.sample_tx_ids_json or "[]")
+            except json.JSONDecodeError:
+                raw_ids = []
+            for tx_id in raw_ids:
+                if isinstance(tx_id, str) and tx_id in tx_by_id and tx_id not in seen_ids:
+                    sample_txs.append(tx_by_id[tx_id])
+                    seen_ids.add(tx_id)
+            try:
+                compiled = compile_re2(s.pattern)
+            except Exception:
+                compiled = None
+            if compiled is not None:
+                for tx in posted_txs:
+                    if tx.source == "manual_recurring":
+                        continue
+                    texts = [tx.description.casefold()[:4096]]
+                    if tx.merchant and tx.merchant.casefold() != texts[0]:
+                        texts.append(tx.merchant.casefold()[:4096])
+                    if any(compiled.search(value) for value in texts):
+                        if tx.category_id is None:
+                            uncat_count += 1
+                            if len(sample_txs) < 5 and tx.id not in seen_ids:
+                                sample_txs.append(tx)
+                                seen_ids.add(tx.id)
+                        elif tx.category_id == s.category_id:
+                            same_count += 1
+                        else:
+                            conflict_count += 1
+        items.append({
+            "id": s.id,
+            "name": s.name,
+            "pattern": s.pattern,
+            "category_id": s.category_id,
+            "category": categories_map.get(s.category_id, "Uncategorized") if s.category_id else "Uncategorized",
+            "spend_type": s.spend_type,
+            "kind": s.kind,
+            "rationale": s.rationale,
+            "confidence": s.confidence,
+            "source_model": s.source_model,
+            "status": s.status,
+            "created_rule_id": s.created_rule_id,
+            "created_at": utc_iso(s.created_at),
+            "reviewed_at": utc_iso(s.reviewed_at),
+            "match_uncategorized_count": uncat_count,
+            "match_same_category_count": same_count,
+            "conflict_count": conflict_count,
+            "sample_transactions": [{
+                "id": tx.id,
+                "purchase_date": tx.purchase_date.isoformat(),
+                "amount_minor": tx.amount_minor,
+                "description": tx.description,
+                "merchant": tx.merchant,
+                "account_name": accounts_map.get(tx.account_id, "Unknown"),
+                "category": categories_map.get(tx.category_id, "Uncategorized") if tx.category_id else "Uncategorized",
+            } for tx in sample_txs[:5]],
+        })
+    return items
+
+
+@app.get("/api/v1/ai-suggestions")
+def list_ai_suggestions(request: Request, status: Literal["pending", "approved", "dismissed", "all"] = "pending",
+                        db: Session = Depends(db_session)):
+    stmt = select(AIRuleSuggestion).order_by(AIRuleSuggestion.created_at.desc(), AIRuleSuggestion.id)
+    if status != "all":
+        stmt = stmt.where(AIRuleSuggestion.status == status)
+    rows = db.scalars(stmt.limit(200)).all()
+    return envelope(serialize_ai_suggestions(rows, db, include_matches=(status in {"pending", "all"})), request)
+
+
+@app.post("/api/v1/ai-suggestions", status_code=201)
+def create_ai_suggestion(payload: AISuggestionIn, request: Request, db: Session = Depends(db_session)):
+    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    if payload.category_id is not None:
+        category = db.get(Category, payload.category_id)
+        if not category or category.archived:
+            raise HTTPException(422, "Unknown or archived category")
+    normalized_pattern = payload.pattern.strip().casefold()
+    existing_rule = next(
+        (r for r in db.scalars(select(Rule).where(Rule.enabled.is_(True))).all()
+         if r.pattern.strip().casefold() == normalized_pattern),
+        None,
+    )
+    if existing_rule:
+        raise HTTPException(409, "An active rule with this pattern already exists")
+    fp = suggestion_fingerprint(payload.pattern)
+    existing_suggestion = db.scalar(select(AIRuleSuggestion).where(
+        AIRuleSuggestion.fingerprint == fp,
+        AIRuleSuggestion.status.in_(["pending", "dismissed"]),
+    ).limit(1))
+    if existing_suggestion:
+        raise HTTPException(409, "This suggestion is already pending or was dismissed")
+    valid_sample_ids = []
+    if payload.sample_transaction_ids:
+        found = set(db.scalars(select(Transaction.id).where(Transaction.id.in_(payload.sample_transaction_ids))).all())
+        valid_sample_ids = [tx_id for tx_id in payload.sample_transaction_ids if tx_id in found]
+    suggestion = AIRuleSuggestion(
+        fingerprint=fp, name=payload.name, pattern=payload.pattern, category_id=payload.category_id,
+        spend_type=payload.spend_type, kind=payload.kind, rationale=payload.rationale,
+        confidence=payload.confidence, sample_tx_ids_json=json.dumps(valid_sample_ids),
+        source_model=payload.source_model, status="pending",
+    )
+    db.add(suggestion)
+    db.commit()
+    return envelope(serialize_ai_suggestions([suggestion], db, include_matches=True)[0], request)
+
+
+@app.post("/api/v1/ai-suggestions/approve-all")
+def approve_all_ai_suggestions(request: Request, db: Session = Depends(db_session)):
+    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    pending = db.scalars(select(AIRuleSuggestion).where(
+        AIRuleSuggestion.status == "pending").order_by(AIRuleSuggestion.created_at, AIRuleSuggestion.id)).all()
+    if not pending:
+        return envelope({"approved": 0, "changed": 0}, request)
+    compiled_new: list[tuple[Rule, Any]] = []
+    now = utcnow()
+    for suggestion in pending:
+        if suggestion.category_id and not db.get(Category, suggestion.category_id):
+            raise HTTPException(422, f"Unknown category on suggestion {suggestion.name}")
+        rule = Rule(name=suggestion.name, pattern=suggestion.pattern, category_id=suggestion.category_id,
+                    spend_type=suggestion.spend_type, kind=suggestion.kind, priority=100, enabled=True)
+        db.add(rule)
+        db.flush()
+        suggestion.status = "approved"
+        suggestion.reviewed_at = now
+        suggestion.created_rule_id = rule.id
+        compiled_new.append((rule, compile_re2(rule.pattern)))
+    changed = apply_rules_batch_to_history(compiled_new, db)
+    db.commit()
+    return envelope({"approved": len(compiled_new), "changed": changed}, request)
+
+
+@app.post("/api/v1/ai-suggestions/{suggestion_id}/approve", status_code=201)
+def approve_ai_suggestion(suggestion_id: str, payload: AISuggestionApproveIn, request: Request,
+                          db: Session = Depends(db_session)):
+    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    suggestion = db.get(AIRuleSuggestion, suggestion_id)
+    if not suggestion:
+        raise HTTPException(404, "Suggestion not found")
+    if suggestion.status != "pending":
+        raise HTTPException(409, "This suggestion has already been reviewed")
+    changes = payload.model_dump(exclude_unset=True)
+    name = changes.get("name") or suggestion.name
+    pattern = changes.get("pattern") or suggestion.pattern
+    category_id = changes["category_id"] if "category_id" in changes else suggestion.category_id
+    spend_type = changes.get("spend_type") or suggestion.spend_type
+    kind = changes["kind"] if "kind" in changes else suggestion.kind
+    if category_id is not None:
+        category = db.get(Category, category_id)
+        if not category or category.archived:
+            raise HTTPException(422, "Unknown or archived category")
+    rule = Rule(name=name, pattern=pattern, category_id=category_id,
+                spend_type=spend_type, kind=kind, priority=100, enabled=True)
+    db.add(rule)
+    db.flush()
+    suggestion.name = name
+    suggestion.pattern = pattern
+    suggestion.category_id = category_id
+    suggestion.spend_type = spend_type
+    suggestion.kind = kind
+    suggestion.fingerprint = suggestion_fingerprint(pattern)
+    suggestion.status = "approved"
+    suggestion.reviewed_at = utcnow()
+    suggestion.created_rule_id = rule.id
+    changed = apply_single_rule_to_history(rule, db)
+    db.commit()
+    return envelope({"suggestion_id": suggestion.id, "rule_id": rule.id, "changed": changed}, request)
+
+
+@app.post("/api/v1/ai-suggestions/{suggestion_id}/dismiss")
+def dismiss_ai_suggestion(suggestion_id: str, request: Request, db: Session = Depends(db_session)):
+    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    suggestion = db.get(AIRuleSuggestion, suggestion_id)
+    if not suggestion:
+        raise HTTPException(404, "Suggestion not found")
+    if suggestion.status != "pending":
+        raise HTTPException(409, "This suggestion has already been reviewed")
+    suggestion.status = "dismissed"
+    suggestion.reviewed_at = utcnow()
+    db.commit()
+    return envelope({"dismissed": True}, request)
+
+
 @app.post("/api/v1/rules/suggestions/{tx_id}/create", status_code=201)
 def create_rule_from_suggestion(tx_id: str, payload: RuleFromTransactionIn, request: Request,
                                 db: Session = Depends(db_session)):
@@ -1550,9 +1858,12 @@ def create_rule_from_suggestion(tx_id: str, payload: RuleFromTransactionIn, requ
     tx.rule_locked = False
     tx.rule_reviewed = True
     db.add(rule)
+    db.flush()
+    changed = apply_single_rule_to_history(rule, db)
     db.commit()
     return envelope({"id": rule.id, "name": rule.name, "pattern": rule.pattern,
-                     "category_id": rule.category_id, "spend_type": rule.spend_type, "kind": rule.kind}, request)
+                     "category_id": rule.category_id, "spend_type": rule.spend_type,
+                     "kind": rule.kind, "changed": changed}, request)
 
 
 @app.post("/api/v1/rules/suggestions/{tx_id}/dismiss")
@@ -1578,8 +1889,10 @@ def create_rule(payload: RuleIn, request: Request, db: Session = Depends(db_sess
         raise HTTPException(422, "Unknown category")
     rule = Rule(**payload.model_dump())
     db.add(rule)
+    db.flush()
+    changed = apply_single_rule_to_history(rule, db)
     db.commit()
-    return envelope({"id": rule.id, **payload.model_dump()}, request)
+    return envelope({"id": rule.id, **payload.model_dump(), "changed": changed}, request)
 
 
 @app.patch("/api/v1/rules/{rule_id}")
@@ -1599,10 +1912,12 @@ def update_rule(rule_id: str, payload: RulePatch, request: Request, db: Session 
             raise HTTPException(422, "Rule name cannot be blank")
     for key, value in changes.items():
         setattr(rule, key, value)
+    changed = apply_single_rule_to_history(rule, db) if rule.enabled else 0
     db.commit()
     return envelope({"id": rule.id, "name": rule.name, "pattern": rule.pattern,
                      "category_id": rule.category_id, "spend_type": rule.spend_type,
-                     "kind": rule.kind, "priority": rule.priority, "enabled": rule.enabled}, request)
+                     "kind": rule.kind, "priority": rule.priority, "enabled": rule.enabled,
+                     "changed": changed}, request)
 
 
 @app.delete("/api/v1/rules/{rule_id}")
@@ -1610,6 +1925,8 @@ def delete_rule(rule_id: str, request: Request, db: Session = Depends(db_session
     rule = db.get(Rule, rule_id)
     if not rule:
         raise HTTPException(404, "Rule not found")
+    for linked in db.scalars(select(AIRuleSuggestion).where(AIRuleSuggestion.created_rule_id == rule_id)).all():
+        linked.created_rule_id = None
     db.delete(rule)
     db.commit()
     return envelope({"deleted": True}, request)
@@ -1618,14 +1935,7 @@ def delete_rule(rule_id: str, request: Request, db: Session = Depends(db_session
 @app.post("/api/v1/rules/apply")
 def run_rules(request: Request, db: Session = Depends(db_session)):
     compiled_rules = load_compiled_rules(db)
-    changed = 0
-    rows = db.scalars(select(Transaction).where(Transaction.status == "posted")).all()
-    for tx in rows:
-        if tx.source == "manual_recurring":
-            continue  # Scheduled payments retain their explicitly chosen classification.
-        before = (tx.category_id, tx.spend_type, tx.kind, tx.event)
-        apply_rules(tx, db, compiled_rules, force=True)
-        changed += before != (tx.category_id, tx.spend_type, tx.kind, tx.event)
+    changed = apply_rules_batch_to_history(compiled_rules, db)
     db.commit()
     return envelope({"changed": changed}, request)
 

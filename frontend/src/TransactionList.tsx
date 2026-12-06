@@ -16,6 +16,7 @@ type Props = {
   onAllocate: (transaction: Tx) => void;
   onDelete: (transaction: Tx) => Promise<void>;
   hideNonExpenses?: boolean; setHideNonExpenses?: (value: boolean) => void;
+  expensesOnly?: boolean; setExpensesOnly?: (value: boolean) => void;
   onlyUncategorized?: boolean; setOnlyUncategorized?: (value: boolean) => void;
   showFilters?: boolean; showYear?: boolean; emptyMessage?: string;
 };
@@ -54,13 +55,13 @@ function TransactionRow({ tx, categories, onUpdate, onAllocate, onDelete, showYe
 }
 
 export default function TransactionList({ rows, categories, onUpdate, onAllocate, onDelete,
-  hideNonExpenses = false, setHideNonExpenses, onlyUncategorized = false, setOnlyUncategorized,
+  hideNonExpenses = false, setHideNonExpenses, expensesOnly = false, setExpensesOnly, onlyUncategorized = false, setOnlyUncategorized,
   showFilters = true, showYear = false, emptyMessage }: Props) {
   const [query, setQuery] = useState('');
   const searched = showFilters ? filterTransactions(rows, query) : rows;
-  const visible = searched.filter(tx => (!hideNonExpenses || !['transfer', 'income', 'interest'].includes(tx.kind)) && (!onlyUncategorized || !tx.category_id));
+  const visible = searched.filter(tx => (!hideNonExpenses || !['transfer', 'income', 'interest'].includes(tx.kind)) && (!expensesOnly || tx.kind === 'expense') && (!onlyUncategorized || !tx.category_id));
   return <>
-    {showFilters && <div className="list-filters"><label className="transaction-search"><span className="sr-only">Search transactions</span><input type="search" value={query} onChange={e => setQuery(e.target.value)} placeholder="Search merchant, description, account, category…"/></label><label className="hide-toggle"><input type="checkbox" checked={hideNonExpenses} onChange={e => setHideNonExpenses?.(e.target.checked)}/>Hide transfers, income &amp; interest</label><label className="hide-toggle"><input type="checkbox" checked={onlyUncategorized} onChange={e => setOnlyUncategorized?.(e.target.checked)}/>Only uncategorized</label></div>}
+    {showFilters && <div className="list-filters"><label className="transaction-search"><span className="sr-only">Search transactions</span><input type="search" value={query} onChange={e => setQuery(e.target.value)} placeholder="Search merchant, description, account, category…"/></label><label className="hide-toggle"><input type="checkbox" checked={hideNonExpenses} onChange={e => setHideNonExpenses?.(e.target.checked)}/>Hide transfers, income &amp; interest</label><label className="hide-toggle"><input type="checkbox" checked={expensesOnly} onChange={e => setExpensesOnly?.(e.target.checked)}/>Expenses only</label><label className="hide-toggle"><input type="checkbox" checked={onlyUncategorized} onChange={e => setOnlyUncategorized?.(e.target.checked)}/>Only uncategorized</label></div>}
     {!visible.length ? <div className="empty">{emptyMessage || (!rows.length ? 'No transactions this month. Add one manually or import a CSV.' : 'No transactions match your search and filters.')}</div> :
       <div className={`transaction-list${showYear ? ' all-months-list' : ''}`}>{visible.map(tx => <TransactionRow key={tx.id} tx={tx} categories={categories} onUpdate={onUpdate} onAllocate={onAllocate} onDelete={onDelete} showYear={showYear}/>)}</div>}
   </>;

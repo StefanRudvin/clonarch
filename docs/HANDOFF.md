@@ -1,5 +1,27 @@
 # Handoff — updated 2026-12-05
 
+## Dedicated AI Suggestions tab, auto-apply rules to history & Expenses-only filter — 2026-12-05
+
+- Owner approved adding a dedicated **Suggestions** tab for periodic background AI rule proposals, automatically categorizing matching history whenever a rule is approved/created/edited, and adding an **Expenses only** filter (`kind === 'expense'`, excluding refunds) to the Transactions list.
+- **Backend (`backend/src/clonarch/main.py`):**
+  - Added additive table `ai_rule_suggestions` (with indexes on `(status, created_at)` and `fingerprint`) and endpoints:
+    - `GET /api/v1/ai-suggestions?status=pending|approved|dismissed|all` (returns live uncategorized match counts, conflict counts, and up to 5 sample matching transactions).
+    - `POST /api/v1/ai-suggestions` (validates RE2 syntax & active category; deduplicates against existing active rules and pending/dismissed proposals with `409`).
+    - `POST /api/v1/ai-suggestions/{id}/approve` (accepts inline edits, creates the `Rule`, automatically applies it to matching posted non-`manual_recurring` history, marks `approved`).
+    - `POST /api/v1/ai-suggestions/approve-all` (atomically approves all pending proposals and applies them to history).
+    - `POST /api/v1/ai-suggestions/{id}/dismiss` (marks `dismissed` so scheduled jobs will not re-propose the same pattern).
+  - Updated `POST /api/v1/rules`, `PATCH /api/v1/rules/{id}`, and `POST /api/v1/rules/suggestions/{tx_id}/create` to automatically apply the rule to matching posted non-`manual_recurring` history and return `changed`. Updated `DELETE /api/v1/rules/{id}` to null any referencing `ai_rule_suggestions.created_rule_id` for FK safety.
+- **Frontend (`frontend/src/AISuggestions.tsx`, `ai-suggestions.css`, `main.tsx`, `TransactionList.tsx`):**
+  - Added top-level **Suggestions** tab with live unread badge (`tab-badge`), rationale display, sample transaction rows, match/conflict badges, inline Category & Spend type selectors, collapsible advanced Name/Pattern/Kind editor, **Approve & apply**, **Dismiss**, and **Approve all** actions, styled for both light and dark modes.
+  - Added **Expenses only** checkbox filter (`kind === 'expense'`, excluding refunds) to `TransactionList` and `Overview` recent rows.
+- **Helper script (`scripts/submit-ai-suggestions.py`):** Standard-library helper for scheduled 5-day background runs (`--list-uncategorized` read-only JSON export; `--submit` CSRF-authenticated proposal submission skipping `409` duplicates). Never modifies transactions or live rules directly.
+- **Verification performed:**
+  - Backend pytest: **36 passed** (including new `backend/tests/test_ai_suggestions.py`).
+  - Frontend Vitest: **53 passed** across 7 test files (including new `frontend/src/AISuggestions.test.tsx`).
+  - Frontend build (`tsc -b && vite build`): passed cleanly.
+  - Read-only smoke of `scripts/submit-ai-suggestions.py --list-uncategorized --days 90`: passed.
+  - `docs/API.md` and `docs/HANDOFF.md` updated. Live Plaid connections and existing financial data untouched.
+
 ## Phase 1 & Phase 2 codebase audit fixes — 2026-12-05
 
 - Owner requested a full security/bug/code-quality audit and approved bundling Phase 1 + Phase 2 fixes while keeping existing saved Plaid connections untouched and allowing `POST /api/v1/rules/apply` to continue re-evaluating manually edited transactions when a rule matches.
