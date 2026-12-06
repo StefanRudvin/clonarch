@@ -1,5 +1,20 @@
 # Handoff — updated 2026-12-05
 
+## Mobile & Tailscale backend readiness — 2026-12-05
+
+- Owner plans a future iOS app over Tailscale (no open ports), confirmed mobile does not need to add/modify Plaid connections, left iOS device security/auth details **TBD**, and asked to implement the remaining backend prep changes.
+- **Changed files:**
+  - `backend/src/clonarch/main.py`: replaced fixed single-host `TrustedHostMiddleware` with strict configurable `CLONARCH_ALLOWED_HOSTS` / `CLONARCH_ALLOWED_ORIGINS` allowlists (defaulting to existing LAN host/origin + localhost/127.0.0.1; wildcards/URLs rejected at startup; invalid `Host` returns JSON `400 INVALID_HOST`; explicit foreign `Origin` on reads returns JSON `403 FOREIGN_ORIGIN`); made `clonarch_session` cookie `Secure` automatically on HTTPS, `CLONARCH_COOKIE_SECURE=1`, or loopback `X-Forwarded-Proto: https`; added `offset` pagination (`>= 0`, `422` if negative) to `GET /api/v1/transactions`; added non-blocking async Plaid sync job endpoints `POST /api/v1/plaid/{connection_id}/sync-jobs` (`202`, coalescing per running connection, `409` on cross-connection lock conflict) and `GET /api/v1/plaid/sync-jobs/{job_id}` (`200`/`404`, bounded in-memory history of 100 jobs, redacted errors) while keeping synchronous `POST /api/v1/plaid/{connection_id}/sync` intact; added typed Pydantic `response_model` definitions across all `/api/v1` routes (also returning `enabled` on `POST /api/v1/rules` for schema consistency) and excluded SPA `/{path:path}` from OpenAPI.
+  - `scripts/export-openapi.py`: zero-dependency script exporting `app.openapi()` JSON using a temporary `CLONARCH_DATA_DIR` so live `var/` is never touched.
+  - `backend/tests/test_mobile_readiness.py`: 5 new tests covering allowlist parsers/wildcard rejection, Tailscale host/origin + HTTPS/loopback-proxy cookies + foreign-Origin read blocking, transaction `offset` pagination, async Plaid sync job coalescing/completion/failure/lock-release, and typed OpenAPI schema + export script.
+  - Updated `docs/API.md`, `docs/IMPLEMENTATION_STATUS.md`, `docs/DECISIONS.md`, and this handoff.
+- **Verification performed:**
+  - Hydrated project-local `backend/.venv` strictly from existing `backend/uv.lock` (`UV_CACHE_DIR=../.cache/uv uv sync --extra test --frozen`; exact 2026-10-27 approved package scope, zero new dependencies or system changes).
+  - Backend pytest (`.venv/bin/pytest -q` in `backend/`): **39 passed** across all 6 test files (34 pre-existing + 5 new in `test_mobile_readiness.py`).
+  - `git diff --check`: verified clean after edits.
+  - No live DB, `.secrets/`, Plaid API calls, frontend files, network/firewall, or systemd service modifications performed.
+- **Unresolved / next:** iOS device security/auth (e.g., Keychain bearer token or Tailscale identity header, scoped away from Plaid Link) remains TBD until iOS device details are decided. To activate on the production VM later, pull/restart `clonarch.service`; when enabling Tailscale Serve, set `CLONARCH_ALLOWED_HOSTS` / `CLONARCH_ALLOWED_ORIGINS` to the exact `.ts.net` hostname/origin.
+
 ## Phase 1 & Phase 2 codebase audit fixes — 2026-12-05
 
 - Owner requested a full security/bug/code-quality audit and approved bundling Phase 1 + Phase 2 fixes while keeping existing saved Plaid connections untouched and allowing `POST /api/v1/rules/apply` to continue re-evaluating manually edited transactions when a rule matches.
@@ -210,4 +225,4 @@ Official public Plaid/ OpenAI documents checked 2026-10-27; URLs/findings record
 
 ## Exact current endpoints
 
-Implemented: GET `/api/v1/context`, `/health/ready`, `/accounts`, `/categories`, `/transactions`, `/reports/monthly`, `/reports/trends`, `/reports/trends/items`, `/rules`, `/rules/suggestions`, `/plaid/status`, `/plaid/connections`; POST `/accounts`, `/transactions`, `/rules`, `/rules/apply`, `/rules/suggestions/{id}/create`, `/rules/suggestions/{id}/dismiss`, `/rules/{id}` (PATCH/DELETE), `/imports/csv`, `/imports/{id}/commit`, `/plaid/link-token`, `/plaid/exchange`, `/plaid/{id}/sync`; PATCH `/transactions/{id}`; PUT/DELETE `/transactions/{id}/allocation`; SPA static routes. The rest of API.md is target design, not guaranteed implemented.
+Implemented: GET `/api/v1/context`, `/health/ready`, `/accounts`, `/categories`, `/recurring-expenses`, `/transactions`, `/reports/monthly`, `/reports/trends`, `/reports/trends/items`, `/rules`, `/rules/suggestions`, `/plaid/status`, `/plaid/connections`, `/plaid/sync-jobs/{job_id}`; POST `/accounts`, `/recurring-expenses`, `/transactions`, `/transactions/search`, `/rules`, `/rules/apply`, `/rules/suggestions/{id}/create`, `/rules/suggestions/{id}/dismiss`, `/imports/csv`, `/imports/{id}/commit`, `/plaid/link-token`, `/plaid/exchange`, `/plaid/{id}/sync`, `/plaid/{id}/sync-jobs`; PATCH `/recurring-expenses/{id}`, `/transactions/{id}`, `/rules/{id}`; DELETE `/transactions/{id}`, `/rules/{id}`, `/transactions/{id}/allocation`; PUT `/transactions/{id}/allocation`; SPA static routes. The rest of API.md is target design, not guaranteed implemented.

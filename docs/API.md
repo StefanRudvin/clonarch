@@ -240,6 +240,18 @@ Official docs support normal web popup OAuth without redirect_uri: test standalo
 
 Retries use a safe classified policy: bounded exponential backoff on rate limits/transient network errors, no retries for invalid credentials until reauth. Sync result contains added/modified/removed/pending-reconciled/issue counts and last successful completion; no raw provider records.
 
+### Implemented 0.1: mobile & Tailscale readiness (2026-12-05)
+
+These additions are **shipped** in 0.1 while keeping existing LAN browser behavior unchanged. iOS device authentication/authorization remains **TBD** (browser CSRF/Origin checks remain active until a native auth scheme is chosen).
+
+- **Multi-host & multi-origin allowlists:** optional comma-separated `CLONARCH_ALLOWED_HOSTS` (exact hosts or `host:port`; wildcards/URLs rejected at startup) and `CLONARCH_ALLOWED_ORIGINS` (exact `http://` or `https://` origins; wildcards rejected) extend the default LAN host/origin. Invalid `Host` returns JSON `400` (`INVALID_HOST`); explicit foreign `Origin` on safe reads (`GET`/`HEAD`/`OPTIONS`) returns JSON `403` (`FOREIGN_ORIGIN`).
+- **HTTPS-aware session cookies:** `GET /api/v1/context` sets `Secure` on `clonarch_session` automatically when served over HTTPS, when `CLONARCH_COOKIE_SECURE=1`, or when a loopback reverse proxy (e.g. tailnet-only `tailscale serve` proxying to `127.0.0.1`) sends `X-Forwarded-Proto: https`. Plain LAN HTTP continues setting `secure=False`.
+- **Transaction pagination:** `GET /api/v1/transactions` accepts optional `offset` (default `0`; negative values return `422`) alongside existing `limit` (`1–250`, default `100`), returning the same `Envelope[list[TransactionOut]]` response.
+- **Async Plaid sync jobs (non-blocking for mobile):**
+  - `POST /api/v1/plaid/{connection_id}/sync-jobs` returns `202` with `{id, connection_id, state:"running"|"succeeded"|"failed", created_at, finished_at, result, error}` (`404` unknown connection, `409` Plaid unconfigured or another connection syncing). Repeated calls while that same connection is already syncing coalesce onto the running job. Existing synchronous `POST /api/v1/plaid/{connection_id}/sync` remains unchanged for the web UI.
+  - `GET /api/v1/plaid/sync-jobs/{job_id}` returns `200` with current job status (`404` unknown). Job history is in-memory and bounded to 100 entries; errors are redacted safe codes/messages (never tokens or raw provider payloads).
+- **Typed OpenAPI 3.1 schema:** all `/api/v1` endpoints declare Pydantic `response_model` schemas (and `POST /api/v1/rules` now also includes `enabled` to match `GET`/`PATCH`). The SPA catch-all is excluded from OpenAPI. Run `scripts/export-openapi.py` to export the schema JSON without touching runtime data or starting the server.
+
 ## 9. Monthly reports, coverage and pay planning
 
 ### Shipped multi-month dashboard (0.1)
