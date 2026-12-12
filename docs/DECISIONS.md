@@ -48,6 +48,11 @@ Owner requested Delete in the transaction list for manually added transactions. 
 - **Implemented defaults:** independent of selected month; posted records only (pending/removed/deleted excluded), plain multi-term text by default, case-insensitive RE2 regex as an option, 50-row pages with full dates and exact match count. Individual category/spend-type/kind edits, allocation controls and protected manual-only deletion reuse existing behavior. No bulk operations or new amount/date/source editing.
 - Read-only POST body avoids putting search terms into access-log URLs; existing CSRF/Origin/Host boundary stays intact. No search history stored, schema changes, new dependencies, provider calls or additional service/listener.
 
+## Future iOS app & Tailscale prep — 2026-12-05
+
+- **Owner confirmed:** a future iOS app will connect privately via Tailscale (or similar, no open ports) and will **not** need to add or change Plaid bank connections from mobile. iOS device security/authentication details remain **TBD**.
+- **Implemented backend prep:** strict configurable multi-host/multi-origin allowlists (`CLONARCH_ALLOWED_HOSTS`, `CLONARCH_ALLOWED_ORIGINS`, rejecting wildcards), foreign-Origin rejection on reads, HTTPS-aware session cookies (including loopback `X-Forwarded-Proto: https`), `offset` pagination on `GET /api/v1/transactions`, non-blocking async Plaid sync jobs (`POST /api/v1/plaid/{id}/sync-jobs` + `GET /api/v1/plaid/sync-jobs/{job_id}`), and typed Pydantic response models across `/api/v1` with `scripts/export-openapi.py`. Native client auth remains intentionally deferred until device details are settled.
+
 ## Revision notes
 
 2026-10-27 owner follow-up supersedes these initial assumptions: target VM unknown → current VM; three Chase/one Amex → latest two Chase/two Amex; posted-date default → purchase date with explicit fallback; manual-only income → owner's Chase checking; amortization deferred → limited explicit expense spreading in v1; JEV undefined → JEX module using remote/Codex preference. Full account grouping and bank availability are not inferred from the word “account.”

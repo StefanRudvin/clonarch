@@ -12,24 +12,24 @@ import secrets
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Generic, Literal, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import re2
 from cryptography.fernet import Fernet, InvalidToken
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, Text, case, create_engine, event, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 ROOT = Path(__file__).resolve().parents[3]
 DATA_DIR = Path(os.environ.get("CLONARCH_DATA_DIR", ROOT / "var")).resolve()
@@ -38,6 +38,85 @@ APP_HOST = os.environ.get("CLONARCH_HOST", "192.168.105.10")
 APP_PORT = int(os.environ.get("CLONARCH_PORT", "8787"))
 APP_ORIGIN = os.environ.get("CLONARCH_ORIGIN", f"http://{APP_HOST}:{APP_PORT}")
 TIMEZONE = os.environ.get("CLONARCH_TIMEZONE", "America/New_York")
+COOKIE_SECURE = os.environ.get("CLONARCH_COOKIE_SECURE", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _parse_allowed_hosts(raw: str, *, default_host: str, default_port: int) -> set[str]:
+    base_host = default_host.strip().lower()
+    hosts = {
+        base_host,
+        f"{base_host}:{default_port}",
+        "localhost",
+        f"localhost:{default_port}",
+        "127.0.0.1",
+        f"127.0.0.1:{default_port}",
+    }
+    for segment in raw.split(","):
+        entry = segment.strip().lower()
+        if not entry:
+            continue
+        if any(ch in entry for ch in "* /\\?#@") or any(ch.isspace() for ch in entry):
+            raise RuntimeError("Invalid CLONARCH_ALLOWED_HOSTS entry; wildcards and URLs are not permitted")
+        hosts.add(entry)
+    return hosts
+
+
+def _normalize_origin(entry: str) -> str:
+    origin = entry.strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(origin)
+    if (parsed.scheme not in {"http", "https"} or not parsed.netloc
+            or parsed.path not in {"", "/"} or parsed.query or parsed.fragment
+            or "*" in parsed.netloc or "@" in parsed.netloc or any(ch.isspace() for ch in origin)):
+        raise RuntimeError("Invalid CLONARCH_ALLOWED_ORIGINS entry; exact http(s) origins only, no wildcards")
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
+def _parse_allowed_origins(raw: str, *, default_origin: str) -> set[str]:
+    origins = {_normalize_origin(default_origin)}
+    for segment in raw.split(","):
+        if segment.strip():
+            origins.add(_normalize_origin(segment))
+    return origins
+
+
+def _host_is_allowed(host_header: str | None, allowed_hosts: set[str]) -> bool:
+    if not host_header:
+        return False
+    host = host_header.strip().lower()
+    if not host or any(ch in host for ch in "/\\?#@") or any(ch.isspace() for ch in host):
+        return False
+    if host in allowed_hosts:
+        return True
+    if host.startswith("["):
+        closing = host.find("]")
+        if closing == -1:
+            return False
+        bare = host[:closing + 1]
+    elif ":" in host:
+        bare, port = host.rsplit(":", 1)
+        if not port.isdigit():
+            return False
+    else:
+        bare = host
+    return bare in allowed_hosts
+
+
+def _is_https_request(request: Request) -> bool:
+    if COOKIE_SECURE or request.url.scheme == "https":
+        return True
+    if request.client and request.client.host in {"127.0.0.1", "::1"}:
+        forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        if forwarded == "https":
+            return True
+    return False
+
+
+ALLOWED_HOSTS = _parse_allowed_hosts(
+    os.environ.get("CLONARCH_ALLOWED_HOSTS", ""), default_host=APP_HOST, default_port=APP_PORT
+)
+ALLOWED_ORIGINS = _parse_allowed_origins(
+    os.environ.get("CLONARCH_ALLOWED_ORIGINS", ""), default_origin=APP_ORIGIN
+)
 
 
 def utcnow() -> datetime:
@@ -81,6 +160,9 @@ MAX_CSRF_SESSIONS = 1000
 csrf_sessions: dict[str, tuple[str, float]] = {}
 csrf_lock = threading.Lock()
 plaid_sync_lock = threading.Lock()
+MAX_SYNC_JOBS = 100
+sync_jobs: dict[str, dict[str, Any]] = {}
+sync_jobs_lock = threading.Lock()
 
 
 def _prune_csrf_sessions(now: float) -> None:
@@ -536,6 +618,322 @@ class AllocationIn(BaseModel):
         return self
 
 
+T = TypeVar("T")
+
+
+class MetaOut(BaseModel):
+    request_id: str
+
+
+class Envelope(BaseModel, Generic[T]):
+    data: T
+    meta: MetaOut
+
+
+class HealthReadyOut(BaseModel):
+    status: str
+    app: str
+
+
+class ContextFeaturesOut(BaseModel):
+    plaid: bool
+    jex: bool
+    imports: bool
+
+
+class ContextOut(BaseModel):
+    name: str
+    currency: str
+    timezone: str
+    date_basis: str
+    features: ContextFeaturesOut
+
+
+class AccountOut(BaseModel):
+    id: str
+    name: str
+    owner: str
+    kind: str
+
+
+class CategoryOut(BaseModel):
+    id: str
+    name: str
+
+
+class AllocationSummaryOut(BaseModel):
+    start_month: str
+    end_month_exclusive: str
+
+
+class AllocationOut(BaseModel):
+    transaction_id: str
+    start_month: str
+    end_month_exclusive: str
+    monthly_minor: list[int]
+
+
+class TransactionOut(BaseModel):
+    id: str
+    account_id: str
+    account_name: str
+    amount_minor: int
+    currency: str
+    purchase_date: str
+    posted_date: str | None
+    date_provenance: str
+    description: str
+    merchant: str | None
+    kind: str
+    category_id: str | None
+    category: str
+    spend_type: str
+    event: str | None
+    source: str
+    status: str
+    rule_locked: bool
+    can_delete: bool
+    recurring_id: str | None
+    allocation: AllocationSummaryOut | None
+
+
+class TransactionSearchOut(BaseModel):
+    items: list[TransactionOut]
+    total: int
+    offset: int
+    limit: int
+
+
+class RecurringExpenseOut(BaseModel):
+    id: str
+    account_id: str
+    account_name: str
+    amount_minor: int
+    currency: str
+    kind: str
+    description: str
+    category_id: str | None
+    category: str
+    spend_type: str
+    start_date: str
+    end_date: str | None
+    next_date: str | None
+    active: bool
+    version: int
+
+
+class MonthlyActualTotalsOut(BaseModel):
+    regular_minor: int
+    exceptional_minor: int
+    total_expense_minor: int
+    income_minor: int
+    recorded_surplus_minor: int
+
+
+class MonthlyNormalizedTotalsOut(BaseModel):
+    regular_minor: int
+    exceptional_minor: int
+    total_expense_minor: int
+
+
+class MonthlyCategoryTotalOut(BaseModel):
+    category_id: str
+    actual_minor: int
+    normalized_minor: int
+
+
+class MonthlyReportOut(BaseModel):
+    month: str
+    currency: str
+    timezone: str
+    actual: MonthlyActualTotalsOut
+    normalized: MonthlyNormalizedTotalsOut
+    basis: Literal["actual", "normalized"]
+    by_category: list[MonthlyCategoryTotalOut]
+    transactions: int
+
+
+class TrendBucketOut(BaseModel):
+    month: str
+    record_count: int
+    regular_expense_minor: int
+    exceptional_expense_minor: int
+    regular_refund_minor: int
+    exceptional_refund_minor: int
+    income_minor: int
+    interest_minor: int
+    transfer_in_minor: int
+    transfer_out_minor: int
+
+
+class TrendMonthPointOut(TrendBucketOut):
+    is_current_month: bool
+    coverage: str
+
+
+class TrendCategorySeriesOut(BaseModel):
+    id: str
+    name: str
+    months: list[TrendBucketOut]
+
+
+class TrendsReportOut(BaseModel):
+    currency: str
+    timezone: str
+    basis: Literal["actual", "normalized"]
+    start_month: str
+    end_month: str
+    months: list[TrendMonthPointOut]
+    categories: list[TrendCategorySeriesOut]
+    warnings: list[str]
+
+
+class TrendItemOut(TransactionOut):
+    contribution_minor: int
+
+
+class TrendItemsOut(BaseModel):
+    items: list[TrendItemOut]
+    total: int
+    total_contribution_minor: int
+    offset: int
+    limit: int
+
+
+class RuleSuggestionOut(BaseModel):
+    transaction_id: str
+    description: str
+    merchant: str | None
+    kind: str
+    category_id: str | None
+    category: str
+    spend_type: str
+    suggested_pattern: str
+
+
+class RuleSummaryOut(BaseModel):
+    id: str
+    name: str
+    pattern: str
+    category_id: str | None
+    spend_type: str
+    kind: str | None
+    changed: int | None = None
+
+
+class RuleOut(RuleSummaryOut):
+    priority: int
+    enabled: bool
+
+
+class RuleApplyOut(BaseModel):
+    changed: int
+
+
+class DismissedOut(BaseModel):
+    dismissed: bool
+
+
+class DeletedOut(BaseModel):
+    deleted: bool
+
+
+class ImportErrorOut(BaseModel):
+    row: int
+    error: str
+
+
+class ImportSampleRowOut(BaseModel):
+    row: int
+    purchase_date: str
+    amount_minor: int
+    description: str
+    kind: str
+
+
+class ImportPreviewOut(BaseModel):
+    import_id: str
+    state: str
+    account_name: str
+    candidate_count: int
+    error_count: int
+    errors: list[ImportErrorOut]
+    sample: list[ImportSampleRowOut]
+    sign_convention: str
+    warning: str
+
+
+class ImportCommitOut(BaseModel):
+    import_id: str
+    state: str
+    created: int
+    warning: str
+
+
+class PlaidAccountSummaryOut(BaseModel):
+    name: str
+    mask: str | None
+    subtype: str | None
+
+
+class PlaidConnectionSummaryOut(BaseModel):
+    id: str
+    institution_name: str
+    state: str
+    update_status: str | None
+    last_success_at: str | None
+    accounts: list[PlaidAccountSummaryOut]
+
+
+class PlaidStatusOut(BaseModel):
+    configured: bool
+    environment: str | None
+    history_days_requested: int
+    connections: list[PlaidConnectionSummaryOut]
+
+
+class PlaidLinkTokenOut(BaseModel):
+    link_token: str
+    expiration: str | None
+    history_days_requested: int
+
+
+class PlaidExchangedAccountOut(BaseModel):
+    id: str
+    name: str
+    kind: str
+
+
+class PlaidExchangeOut(BaseModel):
+    connection_id: str
+    institution_name: str
+    accounts: list[PlaidExchangedAccountOut]
+
+
+class PlaidSyncResultOut(BaseModel):
+    added: int
+    modified: int
+    removed: int
+    skipped: int
+    update_status: str | None
+    has_cursor: bool
+
+
+class JobErrorOut(BaseModel):
+    code: str
+    message: str
+
+
+class PlaidSyncJobOut(BaseModel):
+    id: str
+    connection_id: str
+    state: Literal["running", "succeeded", "failed"]
+    created_at: str
+    finished_at: str | None
+    result: PlaidSyncResultOut | None
+    error: JobErrorOut | None
+
+
 def month_index(month: str) -> int:
     year, m = map(int, month.split("-"))
     return year * 12 + m - 1
@@ -813,19 +1211,35 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Clonarch", version="0.1.0", lifespan=lifespan, docs_url=None, redoc_url=None)
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=[f"{APP_HOST}:{APP_PORT}", APP_HOST, "localhost", "127.0.0.1"])
 
 
 @app.middleware("http")
 async def browser_safety(request: Request, call_next):
     request.state.request_id = str(uuid.uuid4())
+    if not _host_is_allowed(request.headers.get("host"), ALLOWED_HOSTS):
+        return JSONResponse(
+            {"error": {"code": "INVALID_HOST", "message": "Invalid host header"}},
+            status_code=400,
+            headers={"Cache-Control": "no-store"},
+        )
+    raw_origin = request.headers.get("origin")
+    origin = raw_origin.strip().rstrip("/").lower() if raw_origin else None
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-        origin = request.headers.get("origin")
         session_id = request.cookies.get("clonarch_session")
         token = request.headers.get("x-csrf-token")
         expected = _get_valid_csrf(session_id) if session_id else None
-        if origin != APP_ORIGIN or not expected or not token or not secrets.compare_digest(expected, token):
-            return JSONResponse({"error": {"code": "CSRF_REJECTED", "message": "Refresh Clonarch and retry"}}, status_code=403)
+        if origin not in ALLOWED_ORIGINS or not expected or not token or not secrets.compare_digest(expected, token):
+            return JSONResponse(
+                {"error": {"code": "CSRF_REJECTED", "message": "Refresh Clonarch and retry"}},
+                status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
+    elif origin is not None and origin not in ALLOWED_ORIGINS:
+        return JSONResponse(
+            {"error": {"code": "FOREIGN_ORIGIN", "message": "Cross-origin requests are not allowed"}},
+            status_code=403,
+            headers={"Cache-Control": "no-store"},
+        )
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -835,15 +1249,17 @@ async def browser_safety(request: Request, call_next):
     return response
 
 
-@app.get("/api/v1/context")
-def context(request: Request):
+@app.get("/api/v1/context", response_model=Envelope[ContextOut])
+def context(request: Request, response: Response):
     session_id, csrf = _issue_csrf_session(request.cookies.get("clonarch_session"))
-    response = JSONResponse(envelope({"name": "Clonarch", "currency": "USD", "timezone": TIMEZONE,
-                                      "date_basis": "purchase date; posted fallback shown",
-                                      "features": {"plaid": plaid_configuration() is not None, "jex": False, "imports": True}}, request))
-    response.set_cookie("clonarch_session", session_id, httponly=True, samesite="strict", secure=False, max_age=CSRF_TTL_SECONDS, path="/")
+    response.set_cookie(
+        "clonarch_session", session_id, httponly=True, samesite="strict",
+        secure=_is_https_request(request), max_age=CSRF_TTL_SECONDS, path="/",
+    )
     response.headers["X-CSRF-Token"] = csrf
-    return response
+    return envelope({"name": "Clonarch", "currency": "USD", "timezone": TIMEZONE,
+                     "date_basis": "purchase date; posted fallback shown",
+                     "features": {"plaid": plaid_configuration() is not None, "jex": False, "imports": True}}, request)
 
 
 def utc_iso(value: datetime | None) -> str | None:
@@ -852,7 +1268,7 @@ def utc_iso(value: datetime | None) -> str | None:
     return value.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-@app.get("/api/v1/plaid/status")
+@app.get("/api/v1/plaid/status", response_model=Envelope[PlaidStatusOut])
 def plaid_status(request: Request, db: Session = Depends(db_session)):
     configured = plaid_configuration() is not None
     rows = db.scalars(select(PlaidConnection).order_by(PlaidConnection.created_at)).all()
@@ -874,7 +1290,7 @@ def plaid_status(request: Request, db: Session = Depends(db_session)):
                      } for c in rows]}, request)
 
 
-@app.post("/api/v1/plaid/link-token")
+@app.post("/api/v1/plaid/link-token", response_model=Envelope[PlaidLinkTokenOut])
 def plaid_link_token(request: Request):
     response = plaid_api("link/token/create", {
         "client_name": "Clonarch", "user": {"client_user_id": "clonarch-household-v1"},
@@ -885,7 +1301,7 @@ def plaid_link_token(request: Request):
                      "history_days_requested": 365}, request)
 
 
-@app.post("/api/v1/plaid/exchange")
+@app.post("/api/v1/plaid/exchange", response_model=Envelope[PlaidExchangeOut])
 def plaid_exchange(payload: PlaidExchangeIn, request: Request, db: Session = Depends(db_session)):
     public_token = payload.public_token
     metadata = payload.metadata if isinstance(payload.metadata, dict) else {}
@@ -1109,12 +1525,78 @@ def sync_plaid_connection(connection: PlaidConnection, db: Session) -> dict[str,
             "skipped": skipped, "update_status": update_status, "has_cursor": bool(cursor)}
 
 
-@app.get("/api/v1/plaid/connections")
+@app.get("/api/v1/plaid/connections", response_model=Envelope[PlaidStatusOut])
 def plaid_connections(request: Request, db: Session = Depends(db_session)):
     return plaid_status(request, db)
 
 
-@app.post("/api/v1/plaid/{connection_id}/sync")
+def _prune_sync_jobs() -> None:
+    if len(sync_jobs) <= MAX_SYNC_JOBS:
+        return
+    finished = [
+        (job_id, job["created_at"])
+        for job_id, job in sync_jobs.items()
+        if job["state"] != "running"
+    ]
+    finished.sort(key=lambda item: item[1])
+    for job_id, _ in finished[:max(0, len(sync_jobs) - MAX_SYNC_JOBS)]:
+        sync_jobs.pop(job_id, None)
+
+
+def _run_plaid_sync_job(job_id: str, connection_id: str) -> None:
+    try:
+        with SessionLocal() as db:
+            connection = db.get(PlaidConnection, connection_id)
+            if not connection:
+                with sync_jobs_lock:
+                    job = sync_jobs.get(job_id)
+                    if job is not None:
+                        job["state"] = "failed"
+                        job["finished_at"] = utc_iso(utcnow())
+                        job["error"] = {"code": "NOT_FOUND", "message": "Plaid connection not found"}
+                return
+            try:
+                result = sync_plaid_connection(connection, db)
+            except HTTPException as exc:
+                db.rollback()
+                connection = db.get(PlaidConnection, connection_id)
+                if connection:
+                    connection.last_error_code = str(exc.detail)[:100]
+                    connection.state = "error" if exc.status_code >= 500 else connection.state
+                    db.commit()
+                with sync_jobs_lock:
+                    job = sync_jobs.get(job_id)
+                    if job is not None:
+                        job["state"] = "failed"
+                        job["finished_at"] = utc_iso(utcnow())
+                        job["error"] = {"code": f"HTTP_{exc.status_code}", "message": str(exc.detail)[:200]}
+                return
+            except Exception as exc:
+                db.rollback()
+                logging.getLogger(__name__).error("Async Plaid sync job failed (%s)", type(exc).__name__)
+                connection = db.get(PlaidConnection, connection_id)
+                if connection:
+                    connection.last_error_code = "SYNC_FAILED"
+                    connection.state = "error"
+                    db.commit()
+                with sync_jobs_lock:
+                    job = sync_jobs.get(job_id)
+                    if job is not None:
+                        job["state"] = "failed"
+                        job["finished_at"] = utc_iso(utcnow())
+                        job["error"] = {"code": "SYNC_FAILED", "message": "Plaid sync failed unexpectedly; check connection status"}
+                return
+            with sync_jobs_lock:
+                job = sync_jobs.get(job_id)
+                if job is not None:
+                    job["state"] = "succeeded"
+                    job["finished_at"] = utc_iso(utcnow())
+                    job["result"] = result
+    finally:
+        plaid_sync_lock.release()
+
+
+@app.post("/api/v1/plaid/{connection_id}/sync", response_model=Envelope[PlaidSyncResultOut])
 def plaid_sync(connection_id: str, request: Request, db: Session = Depends(db_session)):
     connection = db.get(PlaidConnection, connection_id)
     if not connection:
@@ -1137,19 +1619,66 @@ def plaid_sync(connection_id: str, request: Request, db: Session = Depends(db_se
         plaid_sync_lock.release()
 
 
-@app.get("/api/v1/health/ready")
+@app.post("/api/v1/plaid/{connection_id}/sync-jobs", status_code=202, response_model=Envelope[PlaidSyncJobOut])
+def start_plaid_sync_job(connection_id: str, request: Request, db: Session = Depends(db_session)):
+    connection = db.get(PlaidConnection, connection_id)
+    if not connection:
+        raise HTTPException(404, "Plaid connection not found")
+    if plaid_configuration() is None:
+        raise HTTPException(409, "Plaid credentials are not configured")
+    with sync_jobs_lock:
+        for existing in sync_jobs.values():
+            if existing["state"] == "running" and existing["connection_id"] == connection_id:
+                return envelope(dict(existing), request)
+        if not plaid_sync_lock.acquire(blocking=False):
+            raise HTTPException(409, "A Plaid sync is already running; retry shortly")
+        job_id = str(uuid.uuid4())
+        job = {
+            "id": job_id,
+            "connection_id": connection_id,
+            "state": "running",
+            "created_at": utc_iso(utcnow()),
+            "finished_at": None,
+            "result": None,
+            "error": None,
+        }
+        sync_jobs[job_id] = job
+        _prune_sync_jobs()
+        snapshot = dict(job)
+    try:
+        thread = threading.Thread(target=_run_plaid_sync_job, args=(job_id, connection_id), name=f"plaid-sync-{job_id[:8]}", daemon=True)
+        thread.start()
+    except Exception:
+        with sync_jobs_lock:
+            sync_jobs.pop(job_id, None)
+        plaid_sync_lock.release()
+        raise
+    return envelope(snapshot, request)
+
+
+@app.get("/api/v1/plaid/sync-jobs/{job_id}", response_model=Envelope[PlaidSyncJobOut])
+def get_plaid_sync_job(job_id: str, request: Request):
+    with sync_jobs_lock:
+        job = sync_jobs.get(job_id)
+        if not job:
+            raise HTTPException(404, "Plaid sync job not found")
+        snapshot = dict(job)
+    return envelope(snapshot, request)
+
+
+@app.get("/api/v1/health/ready", response_model=HealthReadyOut)
 def health(db: Session = Depends(db_session)):
     db.execute(select(Account.id).limit(1))
     return {"status": "ready", "app": "Clonarch"}
 
 
-@app.get("/api/v1/accounts")
+@app.get("/api/v1/accounts", response_model=Envelope[list[AccountOut]])
 def accounts(request: Request, db: Session = Depends(db_session)):
     rows = db.scalars(select(Account).order_by(Account.kind, Account.name)).all()
     return envelope([{"id": a.id, "name": a.name, "owner": a.owner, "kind": a.kind} for a in rows], request)
 
 
-@app.post("/api/v1/accounts", status_code=201)
+@app.post("/api/v1/accounts", status_code=201, response_model=Envelope[AccountOut])
 def create_account(payload: AccountIn, request: Request, db: Session = Depends(db_session)):
     account = Account(name=payload.name, owner=payload.owner, kind=payload.kind)
     db.add(account)
@@ -1180,7 +1709,7 @@ def validate_recurring_category(category_id: str | None, db: Session):
             raise HTTPException(422, "Choose an active category")
 
 
-@app.get("/api/v1/recurring-expenses")
+@app.get("/api/v1/recurring-expenses", response_model=Envelope[list[RecurringExpenseOut]])
 def recurring_expenses(request: Request, db: Session = Depends(db_session)):
     rows = db.scalars(select(RecurringExpense).order_by(RecurringExpense.created_at, RecurringExpense.id)).all()
     if not rows:
@@ -1193,7 +1722,7 @@ def recurring_expenses(request: Request, db: Session = Depends(db_session)):
     return envelope([recurring_dict(row, db, accounts_map, categories_map) for row in rows], request)
 
 
-@app.post("/api/v1/recurring-expenses", status_code=201)
+@app.post("/api/v1/recurring-expenses", status_code=201, response_model=Envelope[RecurringExpenseOut])
 def create_recurring_expense(payload: RecurringExpenseIn, request: Request,
                              idempotency_key: uuid.UUID = Header(alias="Idempotency-Key"),
                              db: Session = Depends(db_session)):
@@ -1217,7 +1746,7 @@ def create_recurring_expense(payload: RecurringExpenseIn, request: Request,
     return envelope(recurring_dict(schedule, db), request)
 
 
-@app.patch("/api/v1/recurring-expenses/{schedule_id}")
+@app.patch("/api/v1/recurring-expenses/{schedule_id}", response_model=Envelope[RecurringExpenseOut])
 def update_recurring_expense(schedule_id: str, payload: RecurringExpensePatch, request: Request,
                              db: Session = Depends(db_session)):
     db.connection().exec_driver_sql("BEGIN IMMEDIATE")
@@ -1249,15 +1778,17 @@ def update_recurring_expense(schedule_id: str, payload: RecurringExpensePatch, r
     return envelope(recurring_dict(schedule, db), request)
 
 
-@app.get("/api/v1/categories")
+@app.get("/api/v1/categories", response_model=Envelope[list[CategoryOut]])
 def categories(request: Request, db: Session = Depends(db_session)):
     rows = db.scalars(select(Category).where(Category.archived.is_(False)).order_by(Category.name)).all()
     return envelope([{"id": c.id, "name": c.name} for c in rows], request)
 
 
-@app.get("/api/v1/transactions")
+@app.get("/api/v1/transactions", response_model=Envelope[list[TransactionOut]])
 def transactions(request: Request, month: str | None = None, spend_type: str | None = None,
-                category_id: str | None = None, limit: int = 100, db: Session = Depends(db_session)):
+                category_id: str | None = None, offset: int = 0, limit: int = 100, db: Session = Depends(db_session)):
+    if offset < 0:
+        raise HTTPException(422, "offset must be nonnegative")
     limit = min(max(limit, 1), 250)
     stmt = select(Transaction).where(Transaction.status == "posted").order_by(Transaction.purchase_date.desc(), Transaction.id)
     if month:
@@ -1277,11 +1808,11 @@ def transactions(request: Request, month: str | None = None, spend_type: str | N
         stmt = stmt.where(Transaction.category_id.is_(None))
     elif category_id:
         stmt = stmt.where(Transaction.category_id == category_id)
-    rows = db.scalars(stmt.limit(limit)).all()
+    rows = db.scalars(stmt.offset(offset).limit(limit)).all()
     return envelope(tx_dicts(rows, db), request)
 
 
-@app.post("/api/v1/transactions/search")
+@app.post("/api/v1/transactions/search", response_model=Envelope[TransactionSearchOut])
 def search_transactions(payload: TransactionSearchIn, request: Request, db: Session = Depends(db_session)):
     # Query-only POST keeps merchant/regex searches out of URLs/access logs.
     compiled = None
@@ -1325,7 +1856,7 @@ def search_transactions(payload: TransactionSearchIn, request: Request, db: Sess
                      "offset": payload.offset, "limit": payload.limit}, request)
 
 
-@app.post("/api/v1/transactions", status_code=201)
+@app.post("/api/v1/transactions", status_code=201, response_model=Envelope[TransactionOut])
 def add_transaction(payload: TransactionIn, request: Request, db: Session = Depends(db_session)):
     validate_tx(payload, db)
     tx = Transaction(**payload.model_dump(), source="manual", status="posted")
@@ -1342,7 +1873,7 @@ def add_transaction(payload: TransactionIn, request: Request, db: Session = Depe
     return envelope(tx_dict(tx, db), request)
 
 
-@app.delete("/api/v1/transactions/{tx_id}", status_code=204)
+@app.delete("/api/v1/transactions/{tx_id}", status_code=204, response_class=Response)
 def delete_transaction(tx_id: str, db: Session = Depends(db_session)):
     db.connection().exec_driver_sql("BEGIN IMMEDIATE")
     tx = db.get(Transaction, tx_id)
@@ -1357,7 +1888,7 @@ def delete_transaction(tx_id: str, db: Session = Depends(db_session)):
     db.commit()
 
 
-@app.patch("/api/v1/transactions/{tx_id}")
+@app.patch("/api/v1/transactions/{tx_id}", response_model=Envelope[TransactionOut])
 def update_transaction(tx_id: str, payload: TransactionPatch, request: Request, db: Session = Depends(db_session)):
     db.connection().exec_driver_sql("BEGIN IMMEDIATE")
     tx = db.get(Transaction, tx_id)
@@ -1390,7 +1921,7 @@ def update_transaction(tx_id: str, payload: TransactionPatch, request: Request, 
     return envelope(tx_dict(tx, db), request)
 
 
-@app.get("/api/v1/reports/monthly")
+@app.get("/api/v1/reports/monthly", response_model=Envelope[MonthlyReportOut])
 def monthly_report(request: Request, month: str, basis: Literal["actual", "normalized"] = "actual", db: Session = Depends(db_session)):
     if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
         raise HTTPException(422, "month must be YYYY-MM")
@@ -1451,7 +1982,7 @@ def monthly_report(request: Request, month: str, basis: Literal["actual", "norma
     return envelope(report, request)
 
 
-@app.get("/api/v1/reports/trends")
+@app.get("/api/v1/reports/trends", response_model=Envelope[TrendsReportOut])
 def spending_trends(request: Request, end_month: str, months: int = 6,
                     basis: Literal["actual", "normalized"] = "actual", db: Session = Depends(db_session)):
     if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", end_month) or end_month.startswith("0000"):
@@ -1518,7 +2049,7 @@ def spending_trends(request: Request, end_month: str, months: int = 6,
     }, request)
 
 
-@app.get("/api/v1/reports/trends/items")
+@app.get("/api/v1/reports/trends/items", response_model=Envelope[TrendItemsOut])
 def trend_items(request: Request, month: str, category_id: str,
                 basis: Literal["actual", "normalized"] = "actual",
                 regular: bool = True, exceptional: bool = True, refunds: bool = True,
@@ -1585,7 +2116,7 @@ def suggested_rule_pattern(text: str) -> str:
     return ".*" + "".join(parts) + ".*"
 
 
-@app.get("/api/v1/rules/suggestions")
+@app.get("/api/v1/rules/suggestions", response_model=Envelope[list[RuleSuggestionOut]])
 def get_rule_suggestions(request: Request, db: Session = Depends(db_session)):
     rows = db.scalars(select(Transaction).where(
         Transaction.status == "posted", Transaction.rule_locked.is_(True),
@@ -1830,7 +2361,7 @@ def dismiss_ai_suggestion(suggestion_id: str, request: Request, db: Session = De
     return envelope({"dismissed": True}, request)
 
 
-@app.post("/api/v1/rules/suggestions/{tx_id}/create", status_code=201)
+@app.post("/api/v1/rules/suggestions/{tx_id}/create", status_code=201, response_model=Envelope[RuleSummaryOut])
 def create_rule_from_suggestion(tx_id: str, payload: RuleFromTransactionIn, request: Request,
                                 db: Session = Depends(db_session)):
     tx = db.get(Transaction, tx_id)
@@ -1867,7 +2398,7 @@ def create_rule_from_suggestion(tx_id: str, payload: RuleFromTransactionIn, requ
                      "kind": rule.kind, "changed": changed}, request)
 
 
-@app.post("/api/v1/rules/suggestions/{tx_id}/dismiss")
+@app.post("/api/v1/rules/suggestions/{tx_id}/dismiss", response_model=Envelope[DismissedOut])
 def dismiss_rule_suggestion(tx_id: str, request: Request, db: Session = Depends(db_session)):
     tx = db.get(Transaction, tx_id)
     if not tx or tx.status != "posted":
@@ -1877,14 +2408,14 @@ def dismiss_rule_suggestion(tx_id: str, request: Request, db: Session = Depends(
     return envelope({"dismissed": True}, request)
 
 
-@app.get("/api/v1/rules")
+@app.get("/api/v1/rules", response_model=Envelope[list[RuleOut]])
 def get_rules(request: Request, db: Session = Depends(db_session)):
     rows = db.scalars(select(Rule).order_by(Rule.priority, Rule.id)).all()
     return envelope([{"id": r.id, "name": r.name, "pattern": r.pattern, "category_id": r.category_id,
                       "spend_type": r.spend_type, "kind": r.kind, "priority": r.priority, "enabled": r.enabled} for r in rows], request)
 
 
-@app.post("/api/v1/rules", status_code=201)
+@app.post("/api/v1/rules", status_code=201, response_model=Envelope[RuleOut])
 def create_rule(payload: RuleIn, request: Request, db: Session = Depends(db_session)):
     if payload.category_id and not db.get(Category, payload.category_id):
         raise HTTPException(422, "Unknown category")
@@ -1893,10 +2424,10 @@ def create_rule(payload: RuleIn, request: Request, db: Session = Depends(db_sess
     db.flush()
     changed = apply_single_rule_to_history(rule, db)
     db.commit()
-    return envelope({"id": rule.id, **payload.model_dump(), "changed": changed}, request)
+    return envelope({"id": rule.id, **payload.model_dump(), "enabled": rule.enabled, "changed": changed}, request)
 
 
-@app.patch("/api/v1/rules/{rule_id}")
+@app.patch("/api/v1/rules/{rule_id}", response_model=Envelope[RuleOut])
 def update_rule(rule_id: str, payload: RulePatch, request: Request, db: Session = Depends(db_session)):
     rule = db.get(Rule, rule_id)
     if not rule:
@@ -1921,7 +2452,7 @@ def update_rule(rule_id: str, payload: RulePatch, request: Request, db: Session 
                      "changed": changed}, request)
 
 
-@app.delete("/api/v1/rules/{rule_id}")
+@app.delete("/api/v1/rules/{rule_id}", response_model=Envelope[DeletedOut])
 def delete_rule(rule_id: str, request: Request, db: Session = Depends(db_session)):
     rule = db.get(Rule, rule_id)
     if not rule:
@@ -1933,7 +2464,7 @@ def delete_rule(rule_id: str, request: Request, db: Session = Depends(db_session
     return envelope({"deleted": True}, request)
 
 
-@app.post("/api/v1/rules/apply")
+@app.post("/api/v1/rules/apply", response_model=Envelope[RuleApplyOut])
 def run_rules(request: Request, db: Session = Depends(db_session)):
     compiled_rules = load_compiled_rules(db)
     changed = apply_rules_batch_to_history(compiled_rules, db)
@@ -1941,7 +2472,7 @@ def run_rules(request: Request, db: Session = Depends(db_session)):
     return envelope({"changed": changed}, request)
 
 
-@app.put("/api/v1/transactions/{tx_id}/allocation")
+@app.put("/api/v1/transactions/{tx_id}/allocation", response_model=Envelope[AllocationOut])
 def put_allocation(tx_id: str, payload: AllocationIn, request: Request, db: Session = Depends(db_session)):
     tx = db.get(Transaction, tx_id)
     if not tx or tx.status != "posted" or tx.kind not in {"expense", "refund"}:
@@ -1960,7 +2491,7 @@ def put_allocation(tx_id: str, payload: AllocationIn, request: Request, db: Sess
                      "monthly_minor": allocate(-tx.amount_minor, month_index(allocation.end_month_exclusive)-month_index(allocation.start_month))}, request)
 
 
-@app.delete("/api/v1/transactions/{tx_id}/allocation")
+@app.delete("/api/v1/transactions/{tx_id}/allocation", response_model=Envelope[DeletedOut])
 def delete_allocation(tx_id: str, request: Request, db: Session = Depends(db_session)):
     allocation = db.scalar(select(Allocation).where(Allocation.transaction_id == tx_id))
     if allocation:
@@ -1969,7 +2500,7 @@ def delete_allocation(tx_id: str, request: Request, db: Session = Depends(db_ses
     return envelope({"deleted": True}, request)
 
 
-@app.post("/api/v1/imports/csv", status_code=201)
+@app.post("/api/v1/imports/csv", status_code=201, response_model=Envelope[ImportPreviewOut])
 async def import_csv(request: Request, file: UploadFile = File(...), account_id: str = "", db: Session = Depends(db_session)):
     account = db.get(Account, account_id)
     if not account:
@@ -2040,7 +2571,7 @@ async def import_csv(request: Request, file: UploadFile = File(...), account_id:
                      "warning": "Review the preview. Overlapping statement files may duplicate transactions."}, request)
 
 
-@app.post("/api/v1/imports/{batch_id}/commit")
+@app.post("/api/v1/imports/{batch_id}/commit", response_model=Envelope[ImportCommitOut])
 def commit_import(batch_id: str, request: Request, db: Session = Depends(db_session)):
     db.connection().exec_driver_sql("BEGIN IMMEDIATE")
     batch = db.get(ImportBatch, batch_id)
@@ -2066,7 +2597,7 @@ def commit_import(batch_id: str, request: Request, db: Session = Depends(db_sess
                      "warning": "Overlapping statement periods are not automatically deduplicated."}, request)
 
 
-@app.get("/{path:path}")
+@app.get("/{path:path}", include_in_schema=False)
 def frontend(path: str):
     index = ROOT / "frontend" / "dist" / "index.html"
     if path.startswith("api/"):
