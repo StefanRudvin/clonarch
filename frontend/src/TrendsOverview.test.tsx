@@ -3,7 +3,7 @@ import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import TrendsOverview, { MonthlyBars } from './TrendsOverview';
-import { categoryChartSeries, categoryColor, categoryValues, chartSeries, defaultFilters, spending, type TrendPoint, type TrendReport } from './trends';
+import { buildMonthlyPies, categoryChartSeries, categoryColor, categoryValues, chartSeries, defaultFilters, donutSlicePath, formatPercent, spending, type TrendPoint, type TrendReport } from './trends';
 
 afterEach(cleanup);
 const point = (overrides: Partial<TrendPoint> = {}): TrendPoint => ({ month: '2026-10', record_count: 5,
@@ -163,5 +163,72 @@ describe('overview controls', () => {
     rerender(<TrendsOverview month="2026-09" basis="normalized" revision={1} load={load}/>);
     await waitFor(() => expect(load.mock.calls.at(-1)?.[0]).toBe('/reports/trends?end_month=2026-09&months=3&basis=normalized'));
     await screen.findByRole('heading', { name: 'Categories over time' });
+  });
+});
+
+describe('monthly spending pie charts', () => {
+  const multiMonthReport: TrendReport = {
+    currency: 'USD', timezone: 'America/New_York', basis: 'actual', start_month: '2026-09', end_month: '2026-10',
+    months: [
+      point({ month: '2026-09', regular_expense_minor: 4000, exceptional_expense_minor: 6000, regular_refund_minor: 0, exceptional_refund_minor: 0 }),
+      point({ month: '2026-10', regular_expense_minor: 10000, exceptional_expense_minor: 5000, regular_refund_minor: 2000, exceptional_refund_minor: 0 }),
+    ],
+    categories: [
+      { id: 'food', name: 'Food', months: [
+        point({ month: '2026-09', regular_expense_minor: 4000, exceptional_expense_minor: 0, regular_refund_minor: 0, exceptional_refund_minor: 0 }),
+        point({ month: '2026-10', regular_expense_minor: 10000, exceptional_expense_minor: 0, regular_refund_minor: 0, exceptional_refund_minor: 0 }),
+      ] },
+      { id: 'travel', name: 'Travel', months: [
+        point({ month: '2026-09', regular_expense_minor: 0, exceptional_expense_minor: 6000, regular_refund_minor: 0, exceptional_refund_minor: 0 }),
+        point({ month: '2026-10', regular_expense_minor: 0, exceptional_expense_minor: 5000, regular_refund_minor: 0, exceptional_refund_minor: 0 }),
+      ] },
+      { id: 'gear', name: 'Gear', months: [
+        point({ month: '2026-09', regular_expense_minor: 0, exceptional_expense_minor: 0, regular_refund_minor: 0, exceptional_refund_minor: 0 }),
+        point({ month: '2026-10', regular_expense_minor: 0, exceptional_expense_minor: 0, regular_refund_minor: 2000, exceptional_refund_minor: 0 }),
+      ] },
+    ],
+    warnings: [],
+  };
+
+  it('formats percentages accurately and generates finite donut geometry including 100% single slices', () => {
+    expect(formatPercent(1000, 1000)).toBe('100%');
+    expect(formatPercent(9000, 13500)).toBe('66.7%');
+    expect(formatPercent(1, 5000)).toBe('<0.1%');
+    expect(formatPercent(0, 1000)).toBe('0%');
+
+    const fullRing = donutSlicePath(140, 140, 114, 68, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2);
+    expect(fullRing).toContain('M 140 26');
+    expect(fullRing).toContain('M 140 72');
+    expect(fullRing).not.toContain('NaN');
+
+    const quarter = donutSlicePath(140, 140, 114, 68, -Math.PI / 2, 0);
+    expect(quarter.length).toBeGreaterThan(20);
+    expect(quarter).not.toContain('NaN');
+    expect(donutSlicePath(140, 140, 114, 68, 0, 0)).toBe('');
+  });
+
+  it('builds per-month slices sorted largest-first, preserves category colors, and separates net refunds', () => {
+    const ranked = [multiMonthReport.categories[0], multiMonthReport.categories[1], multiMonthReport.categories[2]];
+    const pies = buildMonthlyPies(multiMonthReport, ranked, defaultFilters);
+    expect(pies).toHaveLength(2);
+    // September: Travel ($60, 60%) > Food ($40, 40%) while keeping Travel's ranked color (index 1).
+    expect(pies[0].slices.map(s => [s.categoryId, s.percentLabel, s.color])).toEqual([
+      ['travel', '60.0%', categoryColor(1)],
+      ['food', '40.0%', categoryColor(0)],
+    ]);
+    // October: Food ($100, 66.7%), Travel ($50, 33.3%); Gear (-$20) separated into net credits.
+    expect(pies[1].positiveTotalMinor).toBe(15000);
+    expect(pies[1].negativeTotalMinor).toBe(-2000);
+    expect(pies[1].netSpendingMinor).toBe(13000);
+    expect(pies[1].slices.map(s => [s.categoryId, s.percentLabel])).toEqual([
+      ['food', '66.7%'],
+      ['travel', '33.3%'],
+    ]);
+    expect(pies[1].negativeCategories).toEqual([
+      { categoryId: 'gear', label: 'Gear', color: categoryColor(2), amountMinor: -2000 },
+    ]);
+    // Disabling both spending toggles clears slices cleanly.
+    const disabled = buildMonthlyPies(multiMonthReport, ranked, { ...defaultFilters, regular: false, exceptional: false });
+    expect(disabled.every(p => p.slices.length === 0 && p.netSpendingMinor === 0)).toBe(true);
   });
 });

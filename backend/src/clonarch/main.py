@@ -546,8 +546,9 @@ def month_name(index: int) -> str:
 
 
 def plaid_configuration() -> tuple[dict[str, str], Fernet] | None:
-    config_path = ROOT / ".secrets" / "plaid.json"
-    key_path = ROOT / ".secrets" / "plaid-fernet.key"
+    secrets_dir = Path(os.environ.get("CLONARCH_SECRETS_DIR", ROOT / ".secrets")).resolve()
+    config_path = secrets_dir / "plaid.json"
+    key_path = secrets_dir / "plaid-fernet.key"
     if not config_path.is_file() or not key_path.is_file():
         return None
     if config_path.stat().st_mode & 0o077 or key_path.stat().st_mode & 0o077:

@@ -6,6 +6,7 @@ import { applyTheme, readTheme, saveTheme, type Theme } from './theme';
 import TransactionList, { type Tx } from './TransactionList';
 import TransactionSearch from './TransactionSearch';
 import TrendsOverview from './TrendsOverview';
+import SpendingBreakdown from './SpendingBreakdown';
 import AISuggestions from './AISuggestions';
 import { ManualTransactionForm, RecurringExpenses } from './ManualTransactions';
 
@@ -13,6 +14,7 @@ type Account = {id:string;name:string;owner:string;kind:string};
 type Category = {id:string;name:string};
 declare global { interface Window { Plaid?: { create: (config:any) => { open:()=>void } } } }
 let csrf = '';
+export function resetClientState() { csrf = ''; }
 async function api(path:string, options:RequestInit={}) {
  const headers = new Headers(options.headers || {});
  if (options.body && !(options.body instanceof FormData)) headers.set('Content-Type','application/json');
@@ -39,10 +41,10 @@ function ThemeControl(){
  },[theme]);
  return <label className="theme-control"><span>Theme</span><select aria-label="Color theme" value={theme} onChange={e=>{const next=e.target.value as Theme;saveTheme(next);setTheme(next)}}><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>;
 }
- function App(){
+export function App(){
  const [month,setMonth]=useState(thisMonth()),[basis,setBasis]=useState<'actual'|'normalized'>('actual'),[reportRevision,setReportRevision]=useState(0),[ready,setReady]=useState(false);
  const [accounts,setAccounts]=useState<Account[]>([]),[categories,setCategories]=useState<Category[]>([]),[transactions,setTransactions]=useState<Tx[]>([]),[report,setReport]=useState<any>(null),[plaid,setPlaid]=useState<any>(null),[notice,setNotice]=useState(''),[loading,setLoading]=useState(true);
- const [tab,setTab]=useState<'overview'|'trends'|'transactions'|'search'|'rules'|'suggestions'>('overview'),[hideNonExpenses,setHideNonExpenses]=useState(false),[expensesOnly,setExpensesOnly]=useState(false),[onlyUncategorized,setOnlyUncategorized]=useState(false);
+ const [tab,setTab]=useState<'overview'|'trends'|'breakdown'|'transactions'|'search'|'rules'|'suggestions'>('overview'),[hideNonExpenses,setHideNonExpenses]=useState(false),[expensesOnly,setExpensesOnly]=useState(false),[onlyUncategorized,setOnlyUncategorized]=useState(false);
  const [aiPendingCount,setAiPendingCount]=useState(0);
  const [amountSort,setAmountSort]=useState<'desc'|'asc'>('desc');
  const [ruleName,setRuleName]=useState(''),[pattern,setPattern]=useState(''),[ruleCategory,setRuleCategory]=useState(''),[ruleType,setRuleType]=useState('regular'),[ruleKind,setRuleKind]=useState('');
@@ -108,15 +110,16 @@ function ThemeControl(){
  const allocMonthOptions=useMemo(()=>{const base=[3,6,9,12,18,24,36,48,60];const cur=Number(allocMonths);return cur>=1&&cur<=60&&!base.includes(cur)?[...base,cur].sort((a,b)=>a-b):base},[allocMonths]);
  return <div className="shell">
   <header className="top"><button type="button" className="brand" onClick={()=>setTab('overview')}><span className="brand-icon">C</span><span>clonarch<small>HOUSEHOLD FINANCES</small></span></button><div className="top-right"><ThemeControl/><span className="connection"><i/> Local data</span><button className="sync" onClick={connectPlaid}>{plaid?.connections?.length?'Link another account':'Connect accounts'}</button></div></header>
-  <main><div className="eyebrow">YOUR HOUSEHOLD · <span>PRIVATE WORKSPACE</span></div><div className="heading-row"><div><h1>{tab==='suggestions'?'Suggested rules':tab==='search'?'Search transactions':tab==='trends'?'Spending trends':tab==='overview'?'Household overview':'Monthly spending'}</h1><p className="subtitle">Understand what’s normal, and what’s a one-off.</p></div>{tab==='search'||tab==='suggestions'?<span className="all-months-badge">All months</span>:<div className="month-control"><button aria-label="Previous month" onClick={()=>setMonth(m=>shiftMonth(m,-1))}>‹</button><input type="month" value={month} onChange={e=>{if(MONTH_RE.test(e.target.value))setMonth(e.target.value)}}/><button aria-label="Next month" onClick={()=>setMonth(m=>shiftMonth(m,1))}>›</button></div>}</div>
-  <div className="tabs"><button className={tab==='overview'?'active':''} onClick={()=>setTab('overview')}>Overview</button><button className={tab==='trends'?'active':''} onClick={()=>setTab('trends')}>Trends</button><button className={tab==='transactions'?'active':''} onClick={()=>setTab('transactions')}>Transactions</button><button className={tab==='search'?'active':''} onClick={()=>setTab('search')}>Search</button><button className={tab==='rules'?'active':''} onClick={()=>setTab('rules')}>Rules</button><button className={tab==='suggestions'?'active':''} onClick={()=>setTab('suggestions')}>Suggestions{aiPendingCount>0&&<span className="tab-badge" aria-label={`${aiPendingCount} pending suggestions`}>{aiPendingCount}</span>}</button></div>
+  <main><div className="eyebrow">YOUR HOUSEHOLD · <span>PRIVATE WORKSPACE</span></div><div className="heading-row"><div><h1>{tab==='suggestions'?'Suggested rules':tab==='search'?'Search transactions':tab==='breakdown'?'Spending breakdown':tab==='trends'?'Spending trends':tab==='overview'?'Household overview':'Monthly spending'}</h1><p className="subtitle">Understand what’s normal, and what’s a one-off.</p></div>{tab==='search'||tab==='suggestions'?<span className="all-months-badge">All months</span>:<div className="month-control"><button aria-label="Previous month" onClick={()=>setMonth(m=>shiftMonth(m,-1))}>‹</button><input type="month" value={month} onChange={e=>{if(MONTH_RE.test(e.target.value))setMonth(e.target.value)}}/><button aria-label="Next month" onClick={()=>setMonth(m=>shiftMonth(m,1))}>›</button></div>}</div>
+  <div className="tabs"><button className={tab==='overview'?'active':''} onClick={()=>setTab('overview')}>Overview</button><button className={tab==='trends'?'active':''} onClick={()=>setTab('trends')}>Trends</button><button className={tab==='breakdown'?'active':''} onClick={()=>setTab('breakdown')}>Breakdown</button><button className={tab==='transactions'?'active':''} onClick={()=>setTab('transactions')}>Transactions</button><button className={tab==='search'?'active':''} onClick={()=>setTab('search')}>Search</button><button className={tab==='rules'?'active':''} onClick={()=>setTab('rules')}>Rules</button><button className={tab==='suggestions'?'active':''} onClick={()=>setTab('suggestions')}>Suggestions{aiPendingCount>0&&<span className="tab-badge" aria-label={`${aiPendingCount} pending suggestions`}>{aiPendingCount}</span>}</button></div>
   {notice&&<div className="notice" role="status"><span>{notice}</span><button onClick={()=>setNotice('')}>×</button></div>}
   {loading?<div className="empty">Loading your household data…</div>:<>
-  {(tab==='overview'||tab==='trends')&&<>
+  {(tab==='overview'||tab==='trends'||tab==='breakdown')&&<>
    <div className="basis-row"><div><strong>Spending view</strong><small>Actual charges or smoothed annual bills</small></div><div className="segmented"><button className={basis==='actual'?'selected':''} onClick={()=>setBasis('actual')}>Actual</button><button className={basis==='normalized'?'selected':''} onClick={()=>setBasis('normalized')}>Smoothed</button></div></div>
    {basis==='normalized'&&<div className="info">Smoothed view spreads bills you choose over a selected period. Actual charges and income remain unchanged.</div>}
   </>}
   {tab==='trends'&&<TrendsOverview month={month} basis={basis} revision={reportRevision} load={api}/>}
+  {tab==='breakdown'&&<SpendingBreakdown month={month} basis={basis} revision={reportRevision} load={api}/>}
   {tab==='search'&&<TransactionSearch categories={categoriesById} load={api} revision={reportRevision} onUpdate={updateTx} onDelete={deleteTx} onAllocate={openAllocation} refreshOnMutation={false}/>}
   {tab==='suggestions'&&<AISuggestions categories={categories} load={api} revision={reportRevision} onChanged={manualSaved}/>}
   {tab==='overview'&&<>
@@ -151,4 +154,5 @@ function RuleSuggestions({categories,onChanged}:{categories:Category[];onChanged
  return <section className="rule-suggestions"><h3>Review your classifications</h3><p className="tiny">Your manual choices are saved. Adjust the rule’s category and transaction types before creating it.</p>{error&&<p className="error-text">{error}</p>}{!rows.length&&!error&&<div className="empty">No pending classifications. Edit a transaction’s category or type to add it here.</div>}{rows.map(row=>{const draft=drafts[row.transaction_id]||{};const busy=busyId===row.transaction_id;return <div className="suggestion-card" key={row.transaction_id}><strong>{row.description}</strong><small>Currently marked: {row.kind} · {row.category} · {row.spend_type}</small><label>Suggested match pattern<input value={draft.pattern??row.suggested_pattern} onChange={e=>change(row.transaction_id,'pattern',e.target.value)} disabled={busy}/></label><label>Rule category<select value={draft.category_id??(row.category_id||'')} onChange={e=>change(row.transaction_id,'category_id',e.target.value)} disabled={busy}><option value="">Uncategorized</option>{categories.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></label><label>Rule spending type<select value={draft.spend_type||row.spend_type} onChange={e=>change(row.transaction_id,'spend_type',e.target.value)} disabled={busy}><option value="regular">Regular</option><option value="exceptional">Exceptional</option></select></label><label>Rule transaction kind<select value={draft.kind??''} onChange={e=>change(row.transaction_id,'kind',e.target.value)} disabled={busy}><option value="">Leave unchanged</option><option value="expense">Expense</option><option value="refund">Refund</option><option value="income">Income</option><option value="transfer">Transfer</option><option value="interest">Interest</option></select></label><small>Local suggestions allow surrounding text with <code>.*</code> and generalize digit runs as <code>\\d+</code>; no transaction text is sent to an LLM.</small><div className="suggestion-actions"><button className="primary" disabled={busy} onClick={()=>createRule(row)}>{busy?'Saving…':'Create rule'}</button><button className="secondary" disabled={busy} onClick={()=>dismiss(row)}>Dismiss</button></div></div>})}</section>
 }
 
-createRoot(document.getElementById('root')!).render(<React.StrictMode><App/></React.StrictMode>);
+const rootEl = document.getElementById('root');
+if (rootEl) createRoot(rootEl).render(<React.StrictMode><App/></React.StrictMode>);

@@ -94,9 +94,9 @@ export function MonthlyBars({ months, series, label, onCategoryClick }: { months
 
 export default function TrendsOverview({ month, basis, revision, load }: Props) {
   const [range, setRange] = useState(3), [report, setReport] = useState<TrendReport | null>(null);
-  const [drilldown, setDrilldown] = useState<{month: string; categoryId: string; category: string; basis: 'actual' | 'normalized'; filters: TrendFilters} | null>(null);
+  const [drilldown, setDrilldown] = useState<{month: string; categoryId: string; category: string; basis: 'actual' | 'normalized'; filters: TrendFilters; color?: string; shareLabel?: string} | null>(null);
   function openCategory(month: string, series: ChartSeries) {
-    if (series.categoryId) setDrilldown({ month, categoryId: series.categoryId, category: series.label, basis, filters: { ...filters } });
+    if (series.categoryId) setDrilldown({ month, categoryId: series.categoryId, category: series.label, basis, filters: { ...filters }, color: series.color });
   }
   const [filters, setFilters] = useState<TrendFilters>(defaultFilters), [busy, setBusy] = useState(true), [error, setError] = useState(''), [attempt, setAttempt] = useState(0);
   // null means all categories, [] means none. Keep choices across time-range changes.

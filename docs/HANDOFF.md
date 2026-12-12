@@ -1,4 +1,47 @@
-# Handoff — updated 2026-12-05
+# Handoff — updated 2026-12-12
+
+## Tier 1 full-stack acceptance test suite — 2026-12-12
+
+- Owner requested implementing Tier 1 headless acceptance tests (zero new dependencies, isolated from live data and `.secrets/`) covering real backend journeys and real React `<App />` ↔ real FastAPI/SQLite flows.
+- **Testability hooks (`backend/src/clonarch/main.py`, `frontend/src/main.tsx`):**
+  - `plaid_configuration()` now honors optional `CLONARCH_SECRETS_DIR` (defaulting to `ROOT/.secrets`), allowing isolated test servers to run with an empty temp secrets directory and never touch real Plaid credentials.
+  - Exported `App` and `resetClientState()` from `frontend/src/main.tsx` and guarded `createRoot` on `#root` existence so the real `<App />` mounts cleanly in Vitest.
+- **Backend end-to-end acceptance suite (`backend/tests/test_acceptance.py`):**
+  - 4 isolated-DB acceptance tests covering:
+    1. Full monthly household workflow: manual entries (expense, refund, income, interest, transfer) → manual recategorization → local rule suggestion queue → create rule + auto-apply → exact-cent reconciliation across `/reports/monthly`, `/reports/trends`, and `/reports/trends/items`.
+    2. Annual bill and refund allocation lifecycle across year boundary (`PUT`/`DELETE /transactions/{id}/allocation`, Actual vs. Smoothed monthly/trends/drill-down agreement).
+    3. Plaid `modified` sync preserving manual category/spend-type/kind locks, import delete refusal (`409`), security headers (`Cache-Control`, `X-Content-Type-Options`, `X-Frame-Options`, `CSP`), foreign-Origin CSRF rejection, and SPA path-traversal safety.
+    4. Operational scripts: `scripts/backup-rules.py` (mode-`0600` JSON snapshot integrity against temp root) and `scripts/submit-ai-suggestions.py --list-uncategorized`.
+- **Full-stack React `<App />` ↔ FastAPI acceptance suite (`frontend/src/App.acceptance.test.tsx`) & dialog tests (`frontend/src/TrendItemsDialog.test.tsx`):**
+  - Spawns a real Uvicorn/FastAPI backend on an ephemeral `127.0.0.1` port with isolated temp `CLONARCH_DATA_DIR` and empty `CLONARCH_SECRETS_DIR`, bridging relative `/api/v1/*` fetches, real `HttpOnly` session cookies, `Origin`, `X-CSRF-Token`, and multipart CSV uploads with zero API mocks.
+  - Journey 1: Manual regular & exceptional entries → Spread modal (12-month allocation) → Actual vs. Smoothed reconciliation across Overview, Breakdown pie charts, slice drill-down (`TrendItemsDialog`), and Trends.
+  - Journey 2: CSV preview → commit → Transactions `Expenses only` filter & inline recategorization → Rules pending review queue → Create rule → Global Search RE2 regex → delete protection on CSV imports vs. confirmed delete on manual rows → AI Suggestions approve & apply.
+  - Added `frontend/src/TrendItemsDialog.test.tsx` covering pagination, error/retry, empty state, Escape/cancel, and backdrop click-to-close.
+- **Verification performed:**
+  - Backend pytest (`cd backend && ../.tools/bin/uv run --python ../.tools/python/cpython-3.12.16-linux-x86_64-gnu/bin/python3.12 pytest -q`): **40 passed** (including 4 new tests in `test_acceptance.py`).
+  - Frontend Vitest (`npm test --prefix frontend`): **61 passed** across 10 test files (including `App.acceptance.test.tsx` and `TrendItemsDialog.test.tsx`).
+  - Frontend production build (`npm run build --prefix frontend`, `tsc -b && vite build`): passed cleanly.
+  - `git diff --check`: clean. Live DB, `.secrets/`, Plaid connections, and running `clonarch.service` untouched; no software or dependencies installed.
+
+## Dedicated Breakdown tab with monthly spending pie charts & slice drill-down — 2026-12-05
+
+- Owner requested adding interactive monthly spending pie charts with spending percentages and click-to-inspect slice drill-downs, and then moving them into their own dedicated top-level **Breakdown** tab so **Trends** stays focused on bar charts and category history.
+- **Frontend (`frontend/src/trends.ts`, `frontend/src/SpendingPieCharts.tsx`, `frontend/src/SpendingBreakdown.tsx`, `frontend/src/main.tsx`, `frontend/src/TrendItemsDialog.tsx`, `frontend/src/trends.css`, `frontend/src/style.css`, `frontend/src/TrendsOverview.tsx`, `frontend/src/SpendingBreakdown.test.tsx`, `frontend/src/TrendsOverview.test.tsx`):**
+  - Added top-level **Breakdown** tab (placed right after **Trends**) in `main.tsx` sharing the header month picker and Actual/Smoothed spending view selector, with horizontally scrollable `.tabs` on narrow screens.
+  - Added `SpendingBreakdown.tsx` as the standalone tab view with 3/6/12-month range controls (defaulting to the past 6 months), dedicated Regular/Exceptional/Refunds filter cards, loading/error/retry states, and `TrendItemsDialog` integration.
+  - Added pure integer-minor-unit pie helpers in `trends.ts`: `formatPercent`, `buildMonthlyPies`, and `donutSlicePath` (including full 360° single-slice donut rings and stable category colors matching the bar charts).
+  - Added `SpendingPieCharts.tsx` with two layouts:
+    - **By month**: horizontal month strip with mini-donut thumbnails and monthly net totals, paired with a spotlight interactive SVG donut chart (on-slice `%` labels, hover/focus slice pop-out and live center readout, Regular vs Exceptional split bar when both are enabled) and a synced ranked percentage breakdown list with proportional bars.
+    - **All months**: responsive side-by-side comparison grid of interactive monthly pie cards with expandable category lists, synchronized cross-month category highlighting (hovering/focusing a category highlights that category's slice, row, and center readout—including `$0.00`/`0%` or `Net credit`—across every month card simultaneously), and one-tap **Details** focus.
+  - Clicking or pressing `Enter`/`Space` on any pie slice, breakdown row, or net-credit row opens `TrendItemsDialog` via the existing `GET /api/v1/reports/trends/items` endpoint for that exact month, category, basis (`actual`/`normalized`), and active Regular/Exceptional/Refunds filters.
+  - Categories with net refunds (`< 0`) are transparently separated into a clickable **Net refunds & credits** block so pie percentages remain proportional to positive category spending while clearly showing reconciled net totals.
+  - Updated `TrendItemsDialog.tsx` to display the category swatch, percentage share pill, and support backdrop click-to-close. Styled for both light and dark themes and responsive desktop/iPad/mobile viewports in `trends.css`.
+- **Verification performed:**
+  - Frontend Vitest (`npm test --prefix frontend`): **57 passed** across 8 test files (including `frontend/src/SpendingBreakdown.test.tsx` and pie helper tests in `frontend/src/TrendsOverview.test.tsx`).
+  - Frontend production build (`npm run build --prefix frontend`, `tsc -b && vite build`): passed cleanly.
+  - `git diff --check`: clean.
+  - No backend/API/database changes, no dependencies installed, no live Plaid/LLM calls, no service/network changes. Visual iPad/browser review pending.
+- **Next:** Refresh the app on `http://192.168.105.10:8787`, open the new **Breakdown** tab, switch between **By month** and **All months**, and tap any slice or category row to inspect its underlying transactions.
 
 ## Dedicated AI Suggestions tab, auto-apply rules to history & Expenses-only filter — 2026-12-05
 
