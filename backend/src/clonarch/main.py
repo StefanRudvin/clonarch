@@ -223,6 +223,14 @@ class Category(Base):
     archived: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
+class CategoryBudget(Base):
+    __tablename__ = "category_budgets"
+    category_id: Mapped[str] = mapped_column(ForeignKey("categories.id"), primary_key=True)
+    is_essential: Mapped[bool] = mapped_column(Boolean, default=False)
+    monthly_budget_minor: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
 class Transaction(Base):
     __tablename__ = "transactions"
     id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -618,6 +626,27 @@ class AllocationIn(BaseModel):
         return self
 
 
+class CategoryBudgetItemIn(BaseModel):
+    model_config = {"extra": "forbid"}
+    category_id: str = Field(min_length=1, max_length=100)
+    is_essential: bool = Field(strict=True)
+    monthly_budget_minor: int | None = Field(default=None, strict=True, ge=1, le=100_000_000_000)
+
+
+class BudgetsPutIn(BaseModel):
+    model_config = {"extra": "forbid"}
+    items: list[CategoryBudgetItemIn] = Field(max_length=200)
+
+    @model_validator(mode="after")
+    def check_unique_categories(self):
+        seen: set[str] = set()
+        for item in self.items:
+            if item.category_id in seen:
+                raise ValueError("Duplicate category_id in budget items")
+            seen.add(item.category_id)
+        return self
+
+
 T = TypeVar("T")
 
 
@@ -798,6 +827,67 @@ class TrendItemsOut(BaseModel):
     total_contribution_minor: int
     offset: int
     limit: int
+
+
+class CategoryBudgetOut(BaseModel):
+    category_id: str
+    category_name: str
+    is_essential: bool
+    monthly_budget_minor: int | None
+
+
+class MonthPaceOut(BaseModel):
+    state: Literal["past", "current", "future"]
+    day_of_month: int | None
+    days_in_month: int
+    elapsed_ratio_bps: int
+
+
+class BudgetSummaryOut(BaseModel):
+    has_budgets: bool
+    budgeted_count: int
+    total_budget_minor: int
+    total_budgeted_spent_minor: int
+    non_essential_budget_minor: int
+    non_essential_budgeted_spent_minor: int
+    non_essential_unbudgeted_spent_minor: int
+    non_essential_total_spent_minor: int
+    non_essential_3mo_avg_minor: int | None
+    essential_budget_minor: int
+    essential_budgeted_spent_minor: int
+    essential_unbudgeted_spent_minor: int
+    essential_total_spent_minor: int
+    uncategorized_regular_spent_minor: int
+    regular_total_spent_minor: int
+    exceptional_total_spent_minor: int
+    overall_total_spent_minor: int
+
+
+class BudgetCategoryRowOut(BaseModel):
+    category_id: str
+    category_name: str
+    is_essential: bool
+    monthly_budget_minor: int | None
+    regular_spent_minor: int
+    exceptional_spent_minor: int
+    prior_3mo_regular_avg_minor: int
+    tx_count: int
+
+
+class BudgetSpotlightItemOut(TransactionOut):
+    contribution_minor: int
+
+
+class BudgetReportOut(BaseModel):
+    month: str
+    currency: str
+    timezone: str
+    basis: Literal["actual", "normalized"]
+    pace: MonthPaceOut
+    summary: BudgetSummaryOut
+    categories: list[BudgetCategoryRowOut]
+    exceptional_items: list[BudgetSpotlightItemOut]
+    large_regular_items: list[BudgetSpotlightItemOut]
 
 
 class RuleSuggestionOut(BaseModel):
@@ -2086,6 +2176,339 @@ def trend_items(request: Request, month: str, category_id: str,
     return envelope({"items": items, "total": len(matched),
                      "total_contribution_minor": sum(contribution for _, contribution in matched),
                      "offset": offset, "limit": limit}, request)
+
+
+DEFAULT_ESSENTIAL_CATEGORY_NAMES = frozenset({
+    "housing",
+    "home",
+    "home maintenance",
+    "utilities",
+    "groceries",
+    "insurance",
+    "transport",
+    "health",
+    "tax",
+    "tithing",
+})
+LARGE_REGULAR_THRESHOLD_MINOR = 25000  # $250.00
+
+
+def default_is_essential(category_name: str) -> bool:
+    return " ".join(category_name.strip().casefold().split()) in DEFAULT_ESSENTIAL_CATEGORY_NAMES
+
+
+def _round_minor_average(total: int, count: int) -> int:
+    if count <= 0:
+        return 0
+    sign = -1 if total < 0 else 1
+    return sign * ((abs(total) * 2 + count) // (2 * count))
+
+
+def serialize_active_budgets(db: Session) -> list[dict[str, Any]]:
+    active_categories = db.scalars(
+        select(Category).where(Category.archived.is_(False)).order_by(Category.name)
+    ).all()
+    budget_rows = {b.category_id: b for b in db.scalars(select(CategoryBudget)).all()}
+    result: list[dict[str, Any]] = []
+    for cat in active_categories:
+        row = budget_rows.get(cat.id)
+        is_essential = row.is_essential if row is not None else default_is_essential(cat.name)
+        result.append({
+            "category_id": cat.id,
+            "category_name": cat.name,
+            "is_essential": is_essential,
+            "monthly_budget_minor": row.monthly_budget_minor if row is not None else None,
+        })
+    return result
+
+
+@app.get("/api/v1/budgets", response_model=Envelope[list[CategoryBudgetOut]])
+def get_budgets(request: Request, db: Session = Depends(db_session)):
+    return envelope(serialize_active_budgets(db), request)
+
+
+@app.put("/api/v1/budgets", response_model=Envelope[list[CategoryBudgetOut]])
+def put_budgets(payload: BudgetsPutIn, request: Request, db: Session = Depends(db_session)):
+    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    active_categories = {
+        c.id: c
+        for c in db.scalars(select(Category).where(Category.archived.is_(False))).all()
+    }
+    for item in payload.items:
+        if item.category_id not in active_categories:
+            raise HTTPException(422, "Unknown or archived category")
+    existing_rows = {b.category_id: b for b in db.scalars(select(CategoryBudget)).all()}
+    now = utcnow()
+    for item in payload.items:
+        row = existing_rows.get(item.category_id)
+        if row is None:
+            row = CategoryBudget(
+                category_id=item.category_id,
+                is_essential=item.is_essential,
+                monthly_budget_minor=item.monthly_budget_minor,
+                updated_at=now,
+            )
+            db.add(row)
+            existing_rows[item.category_id] = row
+        else:
+            row.is_essential = item.is_essential
+            row.monthly_budget_minor = item.monthly_budget_minor
+            row.updated_at = now
+    db.commit()
+    return envelope(serialize_active_budgets(db), request)
+
+
+@app.get("/api/v1/reports/budget", response_model=Envelope[BudgetReportOut])
+def budget_report(request: Request, month: str,
+                  basis: Literal["actual", "normalized"] = "actual",
+                  db: Session = Depends(db_session)):
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month) or month.startswith("0000"):
+        raise HTTPException(422, "month must be YYYY-MM with a positive year")
+    db.connection().exec_driver_sql("BEGIN")
+    target_idx = month_index(month)
+    year, month_num = map(int, month.split("-"))
+    days_in_month = calendar.monthrange(year, month_num)[1]
+    today = household_today()
+    today_idx = today.year * 12 + today.month - 1
+    if target_idx < today_idx:
+        pace_state: Literal["past", "current", "future"] = "past"
+        day_of_month: int | None = days_in_month
+        elapsed_ratio_bps = 10000
+    elif target_idx > today_idx:
+        pace_state = "future"
+        day_of_month = None
+        elapsed_ratio_bps = 0
+    else:
+        pace_state = "current"
+        day_of_month = min(today.day, days_in_month)
+        elapsed_ratio_bps = (day_of_month * 10000) // days_in_month
+
+    prior_indices = [idx for idx in range(max(12, target_idx - 3), target_idx)]
+    prior_month_has_records: dict[int, bool] = {idx: False for idx in prior_indices}
+    prior_regular_by_cat: dict[str, dict[int, int]] = {}
+    prior_non_essential_by_month: dict[int, int] = {idx: 0 for idx in prior_indices}
+
+    all_categories = {c.id: c for c in db.scalars(select(Category)).all()}
+    budget_rows = {b.category_id: b for b in db.scalars(select(CategoryBudget)).all()}
+
+    def category_meta(cat_id: str | None) -> tuple[str, str, bool, int | None, bool]:
+        if cat_id is None or cat_id not in all_categories:
+            return "uncategorized", "Uncategorized", False, None, False
+        cat = all_categories[cat_id]
+        row = budget_rows.get(cat.id)
+        is_essential = row.is_essential if row is not None else default_is_essential(cat.name)
+        budget_minor = row.monthly_budget_minor if (row is not None and not cat.archived) else None
+        return cat.id, cat.name, is_essential, budget_minor, cat.archived
+
+    allocations = {a.transaction_id: a for a in db.scalars(select(Allocation)).all()}
+    rows = db.scalars(
+        select(Transaction)
+        .where(Transaction.status == "posted")
+        .order_by(Transaction.purchase_date.desc(), Transaction.id)
+    ).all()
+
+    cat_regular: dict[str, int] = {}
+    cat_exceptional: dict[str, int] = {}
+    cat_tx_count: dict[str, int] = {}
+    exceptional_candidates: list[tuple[Transaction, int]] = []
+    large_regular_candidates: list[tuple[Transaction, int, bool]] = []
+
+    for tx in rows:
+        if tx.kind in {"income", "interest"}:
+            eff_date = tx.posted_date or tx.purchase_date
+            tx_idx = eff_date.year * 12 + eff_date.month - 1
+            if tx_idx in prior_month_has_records:
+                prior_month_has_records[tx_idx] = True
+            continue
+        if tx.kind == "transfer":
+            tx_idx = tx.purchase_date.year * 12 + tx.purchase_date.month - 1
+            if tx_idx in prior_month_has_records:
+                prior_month_has_records[tx_idx] = True
+            continue
+        if tx.kind not in {"expense", "refund"}:
+            continue
+
+        base_contribution = -tx.amount_minor
+        allocation = allocations.get(tx.id)
+        cat_key, _, is_essential, _, _ = category_meta(tx.category_id)
+        month_contrib: int | None = None
+
+        if basis == "normalized" and allocation is not None:
+            first = month_index(allocation.start_month)
+            last = month_index(allocation.end_month_exclusive)
+            shares = allocate(base_contribution, last - first)
+            if first <= target_idx < last:
+                month_contrib = shares[target_idx - first]
+            for p_idx in prior_indices:
+                if first <= p_idx < last:
+                    prior_month_has_records[p_idx] = True
+                    if tx.spend_type == "regular":
+                        share = shares[p_idx - first]
+                        cat_buckets = prior_regular_by_cat.setdefault(cat_key, {})
+                        cat_buckets[p_idx] = cat_buckets.get(p_idx, 0) + share
+                        if not is_essential:
+                            prior_non_essential_by_month[p_idx] += share
+        else:
+            tx_idx = tx.purchase_date.year * 12 + tx.purchase_date.month - 1
+            if tx_idx == target_idx:
+                month_contrib = base_contribution
+            if tx_idx in prior_month_has_records:
+                prior_month_has_records[tx_idx] = True
+                if tx.spend_type == "regular":
+                    cat_buckets = prior_regular_by_cat.setdefault(cat_key, {})
+                    cat_buckets[tx_idx] = cat_buckets.get(tx_idx, 0) + base_contribution
+                    if not is_essential:
+                        prior_non_essential_by_month[tx_idx] += base_contribution
+
+        if month_contrib is None:
+            continue
+
+        if tx.spend_type == "regular":
+            cat_regular[cat_key] = cat_regular.get(cat_key, 0) + month_contrib
+            cat_tx_count[cat_key] = cat_tx_count.get(cat_key, 0) + 1
+            if (
+                tx.kind == "expense"
+                and tx.source != "manual_recurring"
+                and month_contrib >= LARGE_REGULAR_THRESHOLD_MINOR
+            ):
+                large_regular_candidates.append((tx, month_contrib, is_essential))
+        else:
+            cat_exceptional[cat_key] = cat_exceptional.get(cat_key, 0) + month_contrib
+            exceptional_candidates.append((tx, month_contrib))
+
+    active_prior = [idx for idx in prior_indices if prior_month_has_records[idx]]
+    n_prior = len(active_prior)
+    non_essential_3mo_avg_minor: int | None = (
+        _round_minor_average(sum(prior_non_essential_by_month[idx] for idx in active_prior), n_prior)
+        if n_prior > 0
+        else None
+    )
+
+    category_rows: list[dict[str, Any]] = []
+    for cat in sorted(all_categories.values(), key=lambda c: (c.name.casefold(), c.id)):
+        _, name, is_essential, budget_minor, archived = category_meta(cat.id)
+        reg_spent = cat_regular.get(cat.id, 0)
+        exc_spent = cat_exceptional.get(cat.id, 0)
+        tx_cnt = cat_tx_count.get(cat.id, 0)
+        if archived and reg_spent == 0 and exc_spent == 0 and tx_cnt == 0:
+            continue
+        prior_total = sum(prior_regular_by_cat.get(cat.id, {}).get(idx, 0) for idx in active_prior)
+        category_rows.append({
+            "category_id": cat.id,
+            "category_name": name,
+            "is_essential": is_essential,
+            "monthly_budget_minor": budget_minor,
+            "regular_spent_minor": reg_spent,
+            "exceptional_spent_minor": exc_spent,
+            "prior_3mo_regular_avg_minor": _round_minor_average(prior_total, n_prior) if n_prior > 0 else 0,
+            "tx_count": tx_cnt,
+        })
+
+    uncat_reg = cat_regular.get("uncategorized", 0)
+    uncat_exc = cat_exceptional.get("uncategorized", 0)
+    uncat_cnt = cat_tx_count.get("uncategorized", 0)
+    if uncat_reg != 0 or uncat_exc != 0 or uncat_cnt > 0:
+        uncat_prior = sum(prior_regular_by_cat.get("uncategorized", {}).get(idx, 0) for idx in active_prior)
+        category_rows.append({
+            "category_id": "uncategorized",
+            "category_name": "Uncategorized",
+            "is_essential": False,
+            "monthly_budget_minor": None,
+            "regular_spent_minor": uncat_reg,
+            "exceptional_spent_minor": uncat_exc,
+            "prior_3mo_regular_avg_minor": _round_minor_average(uncat_prior, n_prior) if n_prior > 0 else 0,
+            "tx_count": uncat_cnt,
+        })
+
+    budgeted_rows = [r for r in category_rows if r["monthly_budget_minor"] is not None]
+    non_ess_rows = [r for r in category_rows if not r["is_essential"]]
+    ess_rows = [r for r in category_rows if r["is_essential"]]
+
+    non_essential_budget_minor = sum(
+        r["monthly_budget_minor"] for r in non_ess_rows if r["monthly_budget_minor"] is not None
+    )
+    non_essential_budgeted_spent_minor = sum(
+        r["regular_spent_minor"] for r in non_ess_rows if r["monthly_budget_minor"] is not None
+    )
+    non_essential_unbudgeted_spent_minor = sum(
+        r["regular_spent_minor"] for r in non_ess_rows if r["monthly_budget_minor"] is None
+    )
+    non_essential_total_spent_minor = (
+        non_essential_budgeted_spent_minor + non_essential_unbudgeted_spent_minor
+    )
+
+    essential_budget_minor = sum(
+        r["monthly_budget_minor"] for r in ess_rows if r["monthly_budget_minor"] is not None
+    )
+    essential_budgeted_spent_minor = sum(
+        r["regular_spent_minor"] for r in ess_rows if r["monthly_budget_minor"] is not None
+    )
+    essential_unbudgeted_spent_minor = sum(
+        r["regular_spent_minor"] for r in ess_rows if r["monthly_budget_minor"] is None
+    )
+    essential_total_spent_minor = essential_budgeted_spent_minor + essential_unbudgeted_spent_minor
+
+    regular_total_spent_minor = non_essential_total_spent_minor + essential_total_spent_minor
+    exceptional_total_spent_minor = sum(r["exceptional_spent_minor"] for r in category_rows)
+    overall_total_spent_minor = regular_total_spent_minor + exceptional_total_spent_minor
+
+    exceptional_candidates.sort(
+        key=lambda item: (-abs(item[1]), -item[0].purchase_date.toordinal(), item[0].id)
+    )
+    large_regular_candidates.sort(
+        key=lambda item: (1 if item[2] else 0, -item[1], -item[0].purchase_date.toordinal(), item[0].id)
+    )
+    capped_large = large_regular_candidates[:25]
+
+    spotlight_txs = [tx for tx, _ in exceptional_candidates] + [tx for tx, _, _ in capped_large]
+    serialized_map: dict[str, dict[str, Any]] = {}
+    if spotlight_txs:
+        unique_txs = list({tx.id: tx for tx in spotlight_txs}.values())
+        serialized_map = {row["id"]: row for row in tx_dicts(unique_txs, db)}
+
+    exceptional_items = [
+        {**serialized_map[tx.id], "contribution_minor": contrib}
+        for tx, contrib in exceptional_candidates
+    ]
+    large_regular_items = [
+        {**serialized_map[tx.id], "contribution_minor": contrib}
+        for tx, contrib, _ in capped_large
+    ]
+
+    return envelope({
+        "month": month,
+        "currency": "USD",
+        "timezone": TIMEZONE,
+        "basis": basis,
+        "pace": {
+            "state": pace_state,
+            "day_of_month": day_of_month,
+            "days_in_month": days_in_month,
+            "elapsed_ratio_bps": elapsed_ratio_bps,
+        },
+        "summary": {
+            "has_budgets": len(budgeted_rows) > 0,
+            "budgeted_count": len(budgeted_rows),
+            "total_budget_minor": sum(r["monthly_budget_minor"] for r in budgeted_rows),
+            "total_budgeted_spent_minor": sum(r["regular_spent_minor"] for r in budgeted_rows),
+            "non_essential_budget_minor": non_essential_budget_minor,
+            "non_essential_budgeted_spent_minor": non_essential_budgeted_spent_minor,
+            "non_essential_unbudgeted_spent_minor": non_essential_unbudgeted_spent_minor,
+            "non_essential_total_spent_minor": non_essential_total_spent_minor,
+            "non_essential_3mo_avg_minor": non_essential_3mo_avg_minor,
+            "essential_budget_minor": essential_budget_minor,
+            "essential_budgeted_spent_minor": essential_budgeted_spent_minor,
+            "essential_unbudgeted_spent_minor": essential_unbudgeted_spent_minor,
+            "essential_total_spent_minor": essential_total_spent_minor,
+            "uncategorized_regular_spent_minor": uncat_reg,
+            "regular_total_spent_minor": regular_total_spent_minor,
+            "exceptional_total_spent_minor": exceptional_total_spent_minor,
+            "overall_total_spent_minor": overall_total_spent_minor,
+        },
+        "categories": category_rows,
+        "exceptional_items": exceptional_items,
+        "large_regular_items": large_regular_items,
+    }, request)
 
 
 def suggested_rule_pattern(text: str) -> str:

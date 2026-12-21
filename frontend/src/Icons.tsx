@@ -39,6 +39,17 @@ export function OverviewIcon({ size = 18, className }: IconProps = {}) {
   );
 }
 
+export function BudgetIcon({ size = 18, className }: IconProps = {}) {
+  return (
+    <Svg size={size} className={className}>
+      <path d="M4.5 16.5a8 8 0 1 1 15 0" />
+      <path d="M12 13l3.5-3.5" />
+      <circle cx="12" cy="13.5" r="1.5" />
+      <path d="M5 19.5h14" />
+    </Svg>
+  );
+}
+
 export function TransactionsIcon({ size = 18, className }: IconProps = {}) {
   return (
     <Svg size={size} className={className}>

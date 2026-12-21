@@ -1,5 +1,27 @@
 # Handoff — updated 2026-12-21
 
+## Monthly Budget glance, non-essential spending & exceptional purchase spotlight — 2026-12-21
+
+- Owner requested a glanceable monthly budget feature for household quick checks (“this month, how is the budget going?”, especially non-essential spending and big exceptional purchases) and confirmed all four planning decisions:
+  1. Dedicated top-level **Budget** tab (`/budget`) + compact **Budget Pulse** card on **Overview** (`/`).
+  2. Editable **Non-essential** vs. **Essential** tag per category with smart defaults (`Housing`, `Home`, `Home maintenance`, `Utilities`, `Groceries`, `Insurance`, `Transport`, `Health`, `Tax`, `Tithing` start as Essential; all others as Non-essential).
+  3. Category budget bars track **Regular** spending while **Exceptional** purchases get a dedicated spotlight card.
+  4. Spotlight lists **all** `Exceptional` purchases affecting the month (largest impact first) plus flags `$250.00+` non-recurring `Regular` expenses for 1-tap `Mark exceptional` review.
+- **Backend (`backend/src/clonarch/main.py`):**
+  - Added additive SQLite model `CategoryBudget` (`category_budgets`: `category_id` PK/FK, `is_essential`, nullable positive integer `monthly_budget_minor`, `updated_at`), kept separate from `categories` so `scripts/backup-rules.py` never leaks private dollar targets into `backups/rules.json`.
+  - Added typed endpoints `GET /api/v1/budgets`, `PUT /api/v1/budgets` (atomic `BEGIN IMMEDIATE` batch upsert with strict integer-cent & active-category validation + CSRF/Origin protection), and `GET /api/v1/reports/budget?month=YYYY-MM&basis=actual|normalized` (consistent read snapshot returning Eastern `America/New_York` calendar month pacing in basis points, budgeted/unbudgeted Non-essential & Essential rollups reconciling to `/api/v1/reports/monthly` to the exact cent, 1–3 prior non-empty month regular averages, sorted `exceptional_items`, and `$250+` non-recurring `large_regular_items`).
+- **Frontend (`frontend/src/BudgetView.tsx`, `frontend/src/budget.css`, `frontend/src/OverviewView.tsx`, `frontend/src/main.tsx`, `frontend/src/types.ts`, `frontend/src/Icons.tsx`, `frontend/src/style.css`):**
+  - Added **Budget** destination (`/budget`) right below **Overview** in the desktop/iPad sidebar and 6-item mobile bottom nav, sharing the header Month Picker and `Actual | Smoothed` toggle.
+  - Built `BudgetView.tsx` with 3 glanceable hero cards (Budget Health & Today calendar pace marker, Non-Essential total + 3-month average delta + budgeted/unbudgeted breakdown, and Exceptional monthly impact), prioritized **Non-essential** then **Essential** category progress bars (tappable to open editable `TrendItemsDialog`), transparent **Other regular spending (no preset)** list (including `Uncategorized`), and **Exceptional & big purchases** spotlight (`TransactionInspector` on tap + 1-tap **Mark exceptional** with Toast Undo on `$250+` regular charges).
+  - Built `BudgetEditorModal` with `All | Non-essential | Essential` filter + search, 1-tap `3-mo avg · Use $X` autofill, 1-tap `Non-essential | Essential` toggle, exact string-to-cents input parsing, and live footer totals.
+  - Added `OverviewBudgetPulse` to `OverviewView.tsx` (compact pace bar + Non-essential/Exceptional chips when configured, or 1-tap `Set up budgets →` opening the editor on `/budget` when unconfigured).
+- **Tests & Docs (`backend/tests/test_budgets.py`, `frontend/src/BudgetView.test.tsx`, `frontend/src/App.acceptance.test.tsx`, `docs/*.md`):**
+  - Backend pytest (`backend/.venv/bin/pytest -q backend/tests`): **48 passed** (up from 45; 3 new comprehensive tests in `test_budgets.py`).
+  - Frontend Vitest (`npm test --prefix frontend`): **87 passed across 12 test files** (up from 81; 5 new unit/component tests in `BudgetView.test.tsx` + 1 new full-stack Uvicorn/FastAPI + SQLite acceptance journey in `App.acceptance.test.tsx`).
+  - Frontend production build (`npm run build --prefix frontend`, `tsc -b && vite build`): passed cleanly.
+  - Offline local hydration only (`uv sync --extra test --frozen --offline` from local cache; local `node_modules` copy). Zero new packages/dependencies installed, zero external/Plaid/LLM calls, live `/home/rudi/clonarch/var/clonarch.sqlite3`, `.secrets/`, and running `clonarch.service` untouched.
+- **Unresolved / next:** Live browser and iPad Safari visual/touch review remains pending. Before deploying to `/home/rudi/clonarch`, take a mode-`0600` SQLite online backup under `var/backups/`, merge/pull, rebuild `frontend/dist`, and restart `clonarch.service` (`systemctl --user restart clonarch.service`) so startup `create_all` adds `category_budgets`.
+
 ## Modern UI redesign, unified workflows & expanded graph tests — 2026-12-21
 
 - Owner reviewed visual prototypes and approved implementing the full modern web UI redesign (zero new packages, zero backend/API/schema changes, live DB/secrets/service untouched).

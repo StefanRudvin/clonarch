@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import TransactionList from './TransactionList';
+import { OverviewBudgetPulse } from './BudgetView';
 import {
   buildMonthlyPies,
   categoryColor,
@@ -28,6 +29,7 @@ export type OverviewViewProps = {
   onSelectTx: (tx: Tx) => void;
   selectedTxId: string | null;
   onSyncPlaid: (connectionId: string) => Promise<void>;
+  onNavigateBudget?: (opts?: { openEditor?: boolean }) => void;
   onNavigateTransactions: (opts?: { onlyUncategorized?: boolean }) => void;
   onNavigateBreakdown: () => void;
   onNavigateAccounts: () => void;
@@ -94,6 +96,7 @@ export default function OverviewView({
   onSelectTx,
   selectedTxId,
   onSyncPlaid,
+  onNavigateBudget,
   onNavigateTransactions,
   onNavigateBreakdown,
   onNavigateAccounts,
@@ -266,6 +269,16 @@ export default function OverviewView({
           </div>
         </article>
       </section>
+
+      {onNavigateBudget && (
+        <OverviewBudgetPulse
+          month={month}
+          basis={basis}
+          revision={revision}
+          load={load}
+          onNavigateBudget={onNavigateBudget}
+        />
+      )}
 
       <section className="bento-grid" aria-label="Spending highlights and household status">
         <div className="panel top-categories-panel">

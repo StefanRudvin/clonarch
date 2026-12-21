@@ -53,6 +53,15 @@ Owner requested Delete in the transaction list for manually added transactions. 
 - **Owner confirmed:** a future iOS app will connect privately via Tailscale (or similar, no open ports) and will **not** need to add or change Plaid bank connections from mobile. iOS device security/authentication details remain **TBD**.
 - **Implemented backend prep:** strict configurable multi-host/multi-origin allowlists (`CLONARCH_ALLOWED_HOSTS`, `CLONARCH_ALLOWED_ORIGINS`, rejecting wildcards), foreign-Origin rejection on reads, HTTPS-aware session cookies (including loopback `X-Forwarded-Proto: https`), `offset` pagination on `GET /api/v1/transactions`, non-blocking async Plaid sync jobs (`POST /api/v1/plaid/{id}/sync-jobs` + `GET /api/v1/plaid/sync-jobs/{job_id}`), and typed Pydantic response models across `/api/v1` with `scripts/export-openapi.py`. Native client auth remains intentionally deferred until device details are settled.
 
+## Monthly budget glance, non-essential tracking & exceptional spotlight — 2026-12-21
+
+- **Owner confirmed:**
+  1. Place the monthly budget view in a dedicated top-level **Budget** tab (`/budget`) paired with a compact **Budget Pulse** card on **Overview** (`/`).
+  2. Tag each category as **Non-essential** or **Essential**, seeded with smart defaults by category name (`Housing`, `Home`, `Home maintenance`, `Utilities`, `Groceries`, `Insurance`, `Transport`, `Health`, `Tax`, `Tithing` start as Essential; all others as Non-essential) and 1-tap editable in the budget preset editor.
+  3. Category budget progress bars measure **Regular** spending so one-off events do not distort everyday category habits; **Exceptional** purchases appear in a separate spotlight card showing their monthly dollar impact.
+  4. The spotlight section lists **all** purchases marked `Exceptional` this month (sorted largest impact first) plus flags large (`$250.00+`) non-recurring `Regular` expenses so potential one-offs can be switched to `Exceptional` in one tap (with Toast Undo).
+- **Implemented defaults:** standing monthly presets in integer USD cents (`category_budgets` table, optional per category; unbudgeted regular spending and `Uncategorized` remain visible below the bars), calendar month pacing in `America/New_York` (`On pace` / `Watch pace` / `Over budget` + vertical Today tick on current month), 3-month prior non-empty regular averages for 1-tap preset autofill, Actual vs. Smoothed basis support reconciling to `/reports/monthly`, and strict privacy separation so `scripts/backup-rules.py` never exports budget dollar targets into `backups/rules.json`. Zero new dependencies or external calls.
+
 ## Revision notes
 
 2026-10-27 owner follow-up supersedes these initial assumptions: target VM unknown → current VM; three Chase/one Amex → latest two Chase/two Amex; posted-date default → purchase date with explicit fallback; manual-only income → owner's Chase checking; amortization deferred → limited explicit expense spreading in v1; JEV undefined → JEX module using remote/Codex preference. Full account grouping and bank availability are not inferred from the word “account.”
