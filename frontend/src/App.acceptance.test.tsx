@@ -14,7 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { App, resetClientState } from './main';
 
-configure({ asyncUtilTimeout: 5000 });
+configure({ asyncUtilTimeout: 6000 });
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const UVICORN_BIN = path.join(REPO_ROOT, 'backend', '.venv', 'bin', 'uvicorn');
@@ -70,7 +70,9 @@ async function startIsolatedBackend(): Promise<LiveBackend> {
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   );
-  child.stderr?.on('data', chunk => { stderr += chunk.toString(); });
+  child.stderr?.on('data', chunk => {
+    stderr += chunk.toString();
+  });
 
   const deadline = Date.now() + 15000;
   let ready = false;
@@ -80,7 +82,10 @@ async function startIsolatedBackend(): Promise<LiveBackend> {
     }
     try {
       const res = await nativeFetch(`${baseUrl}/api/v1/health/ready`);
-      if (res.ok) { ready = true; break; }
+      if (res.ok) {
+        ready = true;
+        break;
+      }
     } catch {
       // Server still starting.
     }
@@ -107,25 +112,31 @@ async function startIsolatedBackend(): Promise<LiveBackend> {
     }
 
     let body: BodyInit | null | undefined = init?.body;
-    // Serialize jsdom FormData into a standard multipart/form-data body for Node fetch.
-    if (body && typeof (body as FormData).entries === 'function' && Object.prototype.toString.call(body) === '[object FormData]') {
+    if (
+      body &&
+      typeof (body as FormData).entries === 'function' &&
+      Object.prototype.toString.call(body) === '[object FormData]'
+    ) {
       const boundary = `----ClonarchTestBoundary${Math.random().toString(16).slice(2)}`;
       const parts: string[] = [];
       for (const [key, value] of (body as FormData).entries()) {
         if (typeof value === 'string') {
           parts.push(`--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${value}\r\n`);
         } else {
-          const text = typeof value.text === 'function'
-            ? await value.text()
-            : await new Promise<string>((resolve, reject) => {
-                const reader = new FileReader();
-                reader.onload = () => resolve(String(reader.result ?? ''));
-                reader.onerror = () => reject(reader.error || new Error('File read failed'));
-                reader.readAsText(value);
-              });
+          const text =
+            typeof value.text === 'function'
+              ? await value.text()
+              : await new Promise<string>((resolve, reject) => {
+                  const reader = new FileReader();
+                  reader.onload = () => resolve(String(reader.result ?? ''));
+                  reader.onerror = () => reject(reader.error || new Error('File read failed'));
+                  reader.readAsText(value);
+                });
           const filename = value.name || 'upload.csv';
           const mime = value.type || 'text/csv';
-          parts.push(`--${boundary}\r\nContent-Disposition: form-data; name="${key}"; filename="${filename}"\r\nContent-Type: ${mime}\r\n\r\n${text}\r\n`);
+          parts.push(
+            `--${boundary}\r\nContent-Disposition: form-data; name="${key}"; filename="${filename}"\r\nContent-Type: ${mime}\r\n\r\n${text}\r\n`,
+          );
         }
       }
       parts.push(`--${boundary}--\r\n`);
@@ -135,7 +146,11 @@ async function startIsolatedBackend(): Promise<LiveBackend> {
 
     const res = await nativeFetch(url, { ...init, method, headers, body });
     const getSetCookie = (res.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie;
-    const setCookies = getSetCookie ? getSetCookie.call(res.headers) : (res.headers.get('set-cookie') ? [res.headers.get('set-cookie')!] : []);
+    const setCookies = getSetCookie
+      ? getSetCookie.call(res.headers)
+      : res.headers.get('set-cookie')
+        ? [res.headers.get('set-cookie')!]
+        : [];
     for (const rawCookie of setCookies) {
       const pair = rawCookie.split(';')[0];
       const eq = pair.indexOf('=');
@@ -179,8 +194,14 @@ async function startIsolatedBackend(): Promise<LiveBackend> {
     if (child.exitCode === null) {
       child.kill('SIGTERM');
       await new Promise<void>(resolve => {
-        const timer = setTimeout(() => { child.kill('SIGKILL'); resolve(); }, 3000);
-        child.once('exit', () => { clearTimeout(timer); resolve(); });
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          resolve();
+        }, 3000);
+        child.once('exit', () => {
+          clearTimeout(timer);
+          resolve();
+        });
       });
     }
     fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -207,58 +228,68 @@ async function selectHeaderMonth(month: string) {
   await waitFor(() => expect(monthInput.value).toBe(month));
 }
 
+function sidebarNav() {
+  return screen.getByRole('complementary', { name: 'Workspace navigation' });
+}
+
 describe('Clonarch full-stack Tier 1 acceptance journeys', () => {
   it(
-    'adds manual spending, spreads an annual bill, reconciles Actual vs Smoothed across Overview, Breakdown pies, and slice drill-down',
+    'adds manual spending via Add modal, spreads via Inspector drawer, reconciles Actual vs Smoothed, and lets users click and edit categories directly from the Breakdown pie chart and Trends',
     async () => {
       activeBackend = await startIsolatedBackend();
       const { container } = render(<App />);
 
-      await screen.findByRole('heading', { name: 'Household overview' });
+      await screen.findByRole('heading', { name: 'Overview' });
       await screen.findByText('Recent transactions');
       await selectHeaderMonth('2026-10');
       await screen.findByText('2026-10 · purchase date');
 
-      const form = container.querySelector('.entry-form') as HTMLElement;
-      expect(form).toBeTruthy();
+      // 1. Open global + Add modal and add $120.00 regular Groceries expense.
+      fireEvent.click(screen.getByRole('button', { name: /^Add$/ }));
+      let addDialog = await screen.findByRole('dialog');
+      fireEvent.change(within(addDialog).getByLabelText('Purchase date'), { target: { value: '2026-10-05' } });
+      fireEvent.change(within(addDialog).getByLabelText('Amount (USD)'), { target: { value: '120.00' } });
+      fireEvent.change(within(addDialog).getByLabelText('Description'), { target: { value: 'Whole Foods Market' } });
+      const grocOption = Array.from((within(addDialog).getByLabelText('Category') as HTMLSelectElement).options).find(
+        opt => opt.text === 'Groceries',
+      )!;
+      fireEvent.change(within(addDialog).getByLabelText('Category'), { target: { value: grocOption.value } });
+      fireEvent.click(within(addDialog).getByRole('button', { name: 'Add transaction' }));
 
-      // 1. Add $120.00 regular Groceries expense.
-      fireEvent.change(within(form).getByLabelText('Purchase date'), { target: { value: '2026-10-05' } });
-      fireEvent.change(within(form).getByLabelText('Amount (USD)'), { target: { value: '120.00' } });
-      fireEvent.change(within(form).getByLabelText('Description'), { target: { value: 'Whole Foods Market' } });
-      const grocOption = Array.from((within(form).getByLabelText('Category') as HTMLSelectElement).options)
-        .find(opt => opt.text === 'Groceries')!;
-      fireEvent.change(within(form).getByLabelText('Category'), { target: { value: grocOption.value } });
-      fireEvent.click(within(form).getByRole('button', { name: 'Add transaction' }));
-
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
       await screen.findByText('Whole Foods Market');
       await waitFor(() => expect(container.querySelector('.hero-number')?.textContent).toBe('$120.00'));
 
-      // 2. Add $1,200.00 exceptional Travel annual bill.
-      fireEvent.change(within(form).getByLabelText('Purchase date'), { target: { value: '2026-10-12' } });
-      fireEvent.change(within(form).getByLabelText('Amount (USD)'), { target: { value: '1200.00' } });
-      fireEvent.change(within(form).getByLabelText('Description'), { target: { value: 'Annual Travel Pass' } });
-      const travelOption = Array.from((within(form).getByLabelText('Category') as HTMLSelectElement).options)
-        .find(opt => opt.text === 'Travel')!;
-      fireEvent.change(within(form).getByLabelText('Category'), { target: { value: travelOption.value } });
-      fireEvent.change(within(form).getByLabelText('Spending type'), { target: { value: 'exceptional' } });
-      fireEvent.click(within(form).getByRole('button', { name: 'Add transaction' }));
+      // 2. Open + Add modal again and add $1,200.00 exceptional Travel annual bill.
+      fireEvent.click(screen.getByRole('button', { name: /^Add$/ }));
+      addDialog = await screen.findByRole('dialog');
+      fireEvent.change(within(addDialog).getByLabelText('Purchase date'), { target: { value: '2026-10-12' } });
+      fireEvent.change(within(addDialog).getByLabelText('Amount (USD)'), { target: { value: '1200.00' } });
+      fireEvent.change(within(addDialog).getByLabelText('Description'), { target: { value: 'Annual Travel Pass' } });
+      const travelOption = Array.from((within(addDialog).getByLabelText('Category') as HTMLSelectElement).options).find(
+        opt => opt.text === 'Travel',
+      )!;
+      fireEvent.change(within(addDialog).getByLabelText('Category'), { target: { value: travelOption.value } });
+      fireEvent.change(within(addDialog).getByLabelText('Spending type'), { target: { value: 'exceptional' } });
+      fireEvent.click(within(addDialog).getByRole('button', { name: 'Add transaction' }));
 
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
       await screen.findByText('Annual Travel Pass');
       await waitFor(() => {
         const metrics = Array.from(container.querySelectorAll('.metric-number')).map(el => el.textContent);
         expect(metrics).toEqual(['$1,200.00', '$1,320.00']);
       });
 
-      // 3. Open the real Spread modal on Annual Travel Pass and spread over 12 months ($100/mo).
-      const travelRow = screen.getByText('Annual Travel Pass').closest('.tx-row') as HTMLElement;
-      fireEvent.click(within(travelRow).getByRole('button', { name: 'Spread bill' }));
-      const spreadDialog = await screen.findByRole('dialog');
-      expect(within(spreadDialog).getByText('Annual Travel Pass')).toBeTruthy();
-      fireEvent.click(within(spreadDialog).getByRole('button', { name: 'Save spread' }));
+      // 3. Click Annual Travel Pass row on Overview -> opens Slide-Over Inspector Drawer -> spread over 12 months ($100/mo).
+      fireEvent.click(screen.getByText('Annual Travel Pass'));
+      const inspector = await screen.findByRole('dialog', { name: /Transaction details: Annual Travel Pass/i });
+      fireEvent.click(within(inspector).getByRole('button', { name: '12 mo' }));
+      fireEvent.click(within(inspector).getByRole('button', { name: 'Save spread' }));
+      await screen.findByText(/Spread set over 12 months/i);
+      fireEvent.click(within(inspector).getByRole('button', { name: 'Close transaction details' }));
       await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
-      // Switch to Smoothed view -> Overview updates to $120 regular + $100 exceptional = $220 total!
+      // Switch to Smoothed view -> Overview reconciles to $120 regular + $100 exceptional = $220 total.
       fireEvent.click(screen.getByRole('button', { name: 'Smoothed' }));
       await waitFor(() => {
         expect(container.querySelector('.hero-number')?.textContent).toBe('$120.00');
@@ -266,44 +297,101 @@ describe('Clonarch full-stack Tier 1 acceptance journeys', () => {
         expect(metrics).toEqual(['$100.00', '$220.00']);
       });
 
-      // 4. Open Breakdown tab (real backend /reports/trends + /reports/trends/items!).
-      fireEvent.click(screen.getByRole('button', { name: 'Breakdown' }));
+      // 4. Click Groceries directly in Overview Top Categories -> opens editable drill-down.
+      const topCatsCard = screen.getByRole('heading', { name: 'Top categories' }).closest('.panel') as HTMLElement;
+      fireEvent.click(await within(topCatsCard).findByRole('button', { name: /Groceries/i }));
+      let itemsDialog = await screen.findByRole('dialog');
+      await within(itemsDialog).findByText('Whole Foods Market');
+      fireEvent.click(within(itemsDialog).getByRole('button', { name: 'Close transaction details' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+      // 5. Navigate to Insights (defaults to Breakdown pie chart).
+      fireEvent.click(within(sidebarNav()).getByRole('button', { name: 'Insights' }));
       await screen.findByRole('heading', { name: 'Monthly spending breakdown' });
 
-      // Groceries is $120 / $220 = 54.5%, Travel is $100 / $220 = 45.5%.
+      // Verify both Travel (45.5%, $100) and Groceries (54.5%, $120) pie slices render.
       const pieSvg = await screen.findByRole('img', { name: 'Oct 26 spending breakdown by category' });
       const travelSlice = pieSvg.querySelector('path[aria-label*="Travel"]')!;
+      const groceriesSlice = pieSvg.querySelector('path[aria-label*="Groceries"]')!;
       expect(travelSlice.getAttribute('aria-label')).toContain('$100.00');
       expect(travelSlice.getAttribute('aria-label')).toContain('45.5%');
+      expect(groceriesSlice.getAttribute('aria-label')).toContain('$120.00');
+      expect(groceriesSlice.getAttribute('aria-label')).toContain('54.5%');
 
-      // Click the Travel pie slice -> real backend returns Annual Travel Pass with $100.00 smoothed contribution!
+      // Click the Travel pie slice -> real backend returns Annual Travel Pass ($100 smoothed contribution).
       fireEvent.click(travelSlice);
-      const itemsDialog = await screen.findByRole('dialog');
+      itemsDialog = await screen.findByRole('dialog');
       await within(itemsDialog).findByText('Annual Travel Pass');
       expect(within(itemsDialog).getByText('1 items · $100.00 net spending')).toBeTruthy();
       expect(within(itemsDialog).getByText('45.5% of Oct 26 spending')).toBeTruthy();
       fireEvent.click(within(itemsDialog).getByRole('button', { name: 'Close transaction details' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
-      // 5. Open Trends tab -> real backend renders charts cleanly.
-      fireEvent.click(screen.getByRole('button', { name: 'Trends' }));
+      // Click the Groceries pie slice -> edit category inline from Groceries to Dining!
+      fireEvent.click(groceriesSlice);
+      itemsDialog = await screen.findByRole('dialog');
+      await within(itemsDialog).findByText('Whole Foods Market');
+      const inlineCatSelect = within(itemsDialog).getByLabelText('Category for Whole Foods Market') as HTMLSelectElement;
+      const diningOpt = Array.from(inlineCatSelect.options).find(o => o.text === 'Dining')!;
+      fireEvent.change(inlineCatSelect, { target: { value: diningOpt.value } });
+      await screen.findByText(/Updated category → Dining/i);
+      fireEvent.click(within(itemsDialog).getByRole('button', { name: 'Close transaction details' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+      // Pie chart recalculates to Dining (54.5%) and Travel (45.5%), and clicking the new Dining slice opens Whole Foods Market!
+      await waitFor(() => {
+        const updatedPie = screen.getByRole('img', { name: 'Oct 26 spending breakdown by category' });
+        expect(updatedPie.querySelector('path[aria-label*="Dining"]')).toBeTruthy();
+        expect(updatedPie.querySelector('path[aria-label*="Groceries"]')).toBeNull();
+      });
+      const diningSlice = screen
+        .getByRole('img', { name: 'Oct 26 spending breakdown by category' })
+        .querySelector('path[aria-label*="Dining"]')!;
+      fireEvent.click(diningSlice);
+      itemsDialog = await screen.findByRole('dialog');
+      await within(itemsDialog).findByText('Whole Foods Market');
+      fireEvent.click(within(itemsDialog).getByRole('button', { name: 'Close transaction details' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+      // Switch Breakdown to All months grid and click the Travel slice on the Oct 26 card.
+      const layoutToggle = screen.getByRole('group', { name: 'Pie chart layout' });
+      fireEvent.click(within(layoutToggle).getByRole('button', { name: 'All months' }));
+      const octCard = screen.getByLabelText('Oct 26 spending pie chart');
+      const cardTravelSlice = within(octCard).getByRole('img').querySelector('path[aria-label*="Travel"]')!;
+      fireEvent.click(cardTravelSlice);
+      itemsDialog = await screen.findByRole('dialog');
+      await within(itemsDialog).findByText('Annual Travel Pass');
+      fireEvent.click(within(itemsDialog).getByRole('button', { name: 'Close transaction details' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+      // 6. Switch Insights sub-tab to Trends -> verify charts & Regular vs. Exceptional toggle work.
+      const insightsNav = screen.getByRole('group', { name: 'Insights view' });
+      fireEvent.click(within(insightsNav).getByRole('button', { name: 'Trends' }));
       await screen.findByRole('heading', { name: 'Monthly activity by category' });
       expect(screen.getByRole('heading', { name: 'Categories over time' })).toBeTruthy();
+      const diningBar = screen
+        .getByRole('img', { name: 'Income, spending and selected movements by month' })
+        .querySelector('rect[aria-label*="Oct 26 · Dining"]')!;
+      fireEvent.click(diningBar);
+      itemsDialog = await screen.findByRole('dialog');
+      await within(itemsDialog).findByText('Whole Foods Market');
+      fireEvent.click(within(itemsDialog).getByRole('button', { name: 'Close transaction details' }));
     },
-    30000,
+    35000,
   );
 
   it(
-    'imports CSV via preview/commit, enforces delete protection on imports, searches with RE2, creates rules from edits, and approves AI suggestions',
+    'imports CSV in Accounts & Data, triages in unified Transactions with Toast Create rule & Undo, enforces Inspector delete protection, searches All months with RE2, and approves AI suggestions in Rules Hub',
     async () => {
       activeBackend = await startIsolatedBackend();
       const { container } = render(<App />);
 
-      await screen.findByRole('heading', { name: 'Household overview' });
+      await screen.findByRole('heading', { name: 'Overview' });
       await screen.findByText('Recent transactions');
       await selectHeaderMonth('2026-09');
       await screen.findByText('2026-09 · purchase date');
 
-      // 1. Add a manual expense and a manual refund via backend session (real CSRF), then reload via month toggle or UI.
+      // 1. Seed a manual expense and manual refund via authenticated backend session.
       const accountsRes = await activeBackend.requestWithSession('/accounts');
       const card = (await accountsRes.json()).data.find((a: any) => a.kind === 'credit_card');
       const categoriesRes = await activeBackend.requestWithSession('/categories');
@@ -333,7 +421,10 @@ describe('Clonarch full-stack Tier 1 acceptance journeys', () => {
         }),
       });
 
-      // 2. Upload and commit a real CSV file via the Overview Import form.
+      // 2. Navigate to Accounts & Data and import CSV via preview & commit.
+      fireEvent.click(within(sidebarNav()).getByRole('button', { name: /Accounts & Data/i }));
+      await screen.findByRole('heading', { name: /Import transactions/i });
+
       const csvContent = 'date,amount,description\n2026-09-14,-49.99,IMPORTED BOOKSTORE\n';
       const csvFile = new File([csvContent], 'sept.csv', { type: 'text/csv' });
       const fileInput = container.querySelector<HTMLInputElement>('.import-form input[type="file"]')!;
@@ -341,10 +432,10 @@ describe('Clonarch full-stack Tier 1 acceptance journeys', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Preview CSV' }));
       await screen.findByText(/1 rows ready · 0 errors/);
       fireEvent.click(screen.getByRole('button', { name: 'Commit 1 rows' }));
-      await screen.findByText('Imported 1 transactions');
+      await screen.findByText(/Imported 1 transaction/);
 
-      // 3. Open Transactions tab, verify Expenses only filter hides the refund, and recategorize SUNRISE COFFEE #42.
-      fireEvent.click(screen.getByRole('button', { name: 'Transactions' }));
+      // 3. Open unified Transactions view, test Expenses only filter, recategorize SUNRISE COFFEE #42, and test floating Toast Undo + re-edit.
+      fireEvent.click(within(sidebarNav()).getByRole('button', { name: /Transactions/i }));
       await screen.findByText('SUNRISE COFFEE #42');
       expect(screen.getByText('SUNRISE COFFEE REFUND')).toBeTruthy();
 
@@ -355,34 +446,60 @@ describe('Clonarch full-stack Tier 1 acceptance journeys', () => {
       const coffeeRow = screen.getByText('SUNRISE COFFEE #42').closest('.tx-row') as HTMLElement;
       const categorySelect = within(coffeeRow).getByLabelText('Category') as HTMLSelectElement;
       fireEvent.change(categorySelect, { target: { value: dining.id } });
-      await screen.findByText('Updated');
+      await screen.findByText(/Updated SUNRISE COFFEE #42 → Dining/);
+      expect(screen.getByRole('button', { name: 'Create rule' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Undo' })).toBeTruthy();
 
-      // 4. Open Rules tab -> local suggestion queue shows SUNRISE COFFEE #42 -> Create rule.
-      fireEvent.click(screen.getByRole('button', { name: 'Rules' }));
-      await screen.findByText('SUNRISE COFFEE #42');
-      fireEvent.click(screen.getByRole('button', { name: 'Create rule' }));
-      await waitFor(() => expect(screen.getByText('No pending classifications. Edit a transaction’s category or type to add it here.')).toBeTruthy());
+      // Test Undo reverts category cleanly.
+      fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+      await screen.findByText(/Reverted change to SUNRISE COFFEE #42/);
 
-      // 5. Open Search tab -> RE2 search across months -> imported row has NO Delete button, manual row CAN be deleted.
-      fireEvent.click(screen.getByRole('button', { name: 'Search' }));
-      const searchBox = await screen.findByRole('searchbox', { name: /Search all transactions/i });
+      // Recategorize again and create rule from Rules Hub Review Queue.
+      const coffeeRowAgain = screen.getByText('SUNRISE COFFEE #42').closest('.tx-row') as HTMLElement;
+      fireEvent.change(within(coffeeRowAgain).getByLabelText('Category'), { target: { value: dining.id } });
+      await screen.findByText(/Updated SUNRISE COFFEE #42 → Dining/);
+
+      // 4. Open Rules Hub -> Review queue shows local suggestion for SUNRISE COFFEE #42 -> Create rule.
+      fireEvent.click(within(sidebarNav()).getByRole('button', { name: /Rules/i }));
+      const localPanel = (await screen.findByRole('heading', { name: 'Review your classifications' })).closest(
+        '.panel',
+      ) as HTMLElement;
+      await within(localPanel).findByText('SUNRISE COFFEE #42');
+      fireEvent.click(within(localPanel).getByRole('button', { name: 'Create rule' }));
+      await within(localPanel).findByText(
+        'No pending classifications. Edit a transaction’s category or type to add it here.',
+      );
+
+      // 5. Return to unified Transactions -> switch scope to All months -> RE2 regex search -> verify Inspector delete protection vs manual delete.
+      fireEvent.click(within(sidebarNav()).getByRole('button', { name: /Transactions/i }));
+      const scopeGroup = screen.getByRole('group', { name: 'Transaction scope' });
+      fireEvent.click(within(scopeGroup).getByRole('button', { name: 'All months' }));
+
+      const searchBox = await screen.findByRole('searchbox', { name: 'Search transactions' });
       fireEvent.change(screen.getByLabelText('Match mode'), { target: { value: 'regex' } });
       fireEvent.change(searchBox, { target: { value: 'bookstore|coffee #42' } });
-      fireEvent.click(within(container.querySelector('.global-search-form') as HTMLElement).getByRole('button', { name: 'Search' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Search' }));
       await screen.findByText('IMPORTED BOOKSTORE');
       await screen.findByText('SUNRISE COFFEE #42');
 
-      const importedRow = screen.getByText('IMPORTED BOOKSTORE').closest('.tx-row') as HTMLElement;
-      expect(within(importedRow).queryByRole('button', { name: /Delete/i })).toBeNull();
+      // Click imported row -> Inspector shows delete protection and no Delete button.
+      fireEvent.click(screen.getByText('IMPORTED BOOKSTORE'));
+      let inspector = await screen.findByRole('dialog', { name: /Transaction details: IMPORTED BOOKSTORE/i });
+      expect(within(inspector).getByText(/delete protected/i)).toBeTruthy();
+      expect(within(inspector).queryByRole('button', { name: /Delete/i })).toBeNull();
+      fireEvent.click(within(inspector).getByRole('button', { name: 'Close transaction details' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
+      // Click manual row -> Inspector allows confirmed deletion.
       const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
-      const manualSearchRow = screen.getByText('SUNRISE COFFEE #42').closest('.tx-row') as HTMLElement;
-      fireEvent.click(within(manualSearchRow).getByRole('button', { name: /Delete transaction: SUNRISE COFFEE #42/i }));
+      fireEvent.click(screen.getByText('SUNRISE COFFEE #42'));
+      inspector = await screen.findByRole('dialog', { name: /Transaction details: SUNRISE COFFEE #42/i });
+      fireEvent.click(within(inspector).getByRole('button', { name: /Delete transaction: SUNRISE COFFEE #42/i }));
       expect(confirmSpy).toHaveBeenCalledTimes(1);
       confirmSpy.mockRestore();
       await waitFor(() => expect(screen.queryByText('SUNRISE COFFEE #42')).toBeNull());
 
-      // 6. Submit an AI suggestion for IMPORTED BOOKSTORE, open Suggestions tab, and approve & apply it end-to-end.
+      // 6. Submit an AI suggestion for IMPORTED BOOKSTORE, open Rules Hub, approve & apply, and verify Active rules.
       const sugRes = await activeBackend.requestWithSession('/ai-suggestions', {
         method: 'POST',
         body: JSON.stringify({
@@ -395,12 +512,17 @@ describe('Clonarch full-stack Tier 1 acceptance journeys', () => {
       });
       expect(sugRes.status).toBe(201);
 
-      fireEvent.click(screen.getByRole('button', { name: /Suggestions/ }));
+      fireEvent.click(within(sidebarNav()).getByRole('button', { name: /Rules/i }));
       await screen.findByText('Imported Bookstore');
       await screen.findByText('Synthetic bookstore acceptance proposal');
       fireEvent.click(screen.getByRole('button', { name: /Approve & apply/i }));
       await screen.findByText(/No pending rule suggestions right now/i);
+
+      // Switch to Active rules sub-tab and verify the created rule appears.
+      const rulesNav = screen.getByRole('group', { name: 'Rules view' });
+      fireEvent.click(within(rulesNav).getByRole('button', { name: /Active rules/i }));
+      await screen.findByText('Imported Bookstore');
     },
-    30000,
+    35000,
   );
 });

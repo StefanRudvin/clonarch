@@ -5,5 +5,5 @@
   var dark = theme === 'dark' || (theme !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
   var meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', dark ? '#18181b' : '#f5f7f4');
+  if (meta) meta.setAttribute('content', dark ? '#111315' : '#f5f7f6');
 })();

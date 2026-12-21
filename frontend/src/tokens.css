@@ -1,0 +1,116 @@
+/* Clonarch Design Tokens — Light & Slate-Charcoal Dark Mode */
+
+:root {
+  color-scheme: light;
+
+  /* Core surfaces & borders */
+  --bg: #f5f7f6;
+  --surface: #ffffff;
+  --surface-soft: #edf1ef;
+  --surface-hover: #e7ede9;
+  --border: #dde4e0;
+  --border-strong: #c8d3cd;
+
+  /* Text hierarchy */
+  --text: #14221b;
+  --text-secondary: #35473e;
+  --muted: #5d6e65;
+
+  /* Brand & semantic accents */
+  --brand: #1d754e;
+  --brand-hover: #155c3c;
+  --brand-soft: #e6f3ec;
+  --brand-border: #b6dec9;
+  --brand-fg: #ffffff;
+
+  --amber: #b4690e;
+  --amber-soft: #fef3e2;
+  --amber-border: #f2d4a2;
+
+  --income: #177d5c;
+
+  --danger: #c0392b;
+  --danger-soft: #fdecea;
+  --danger-border: #f3c1bc;
+
+  --focus: #1d754e;
+
+  /* Elevation */
+  --shadow-sm: 0 1px 2px rgba(15, 30, 22, 0.04);
+  --shadow-md: 0 4px 18px rgba(15, 30, 22, 0.07);
+  --shadow-lg: 0 18px 50px rgba(10, 22, 16, 0.22);
+
+  /* Radii */
+  --radius-sm: 8px;
+  --radius: 12px;
+  --radius-lg: 16px;
+
+  /* Typography */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Derived surface helpers */
+  --topbar-bg: rgba(245, 247, 246, 0.86);
+  --backdrop: rgba(15, 28, 21, 0.46);
+  --hero-bg: linear-gradient(155deg, #e7f5ee 0%, #f5fbf8 60%, #ffffff 100%);
+  --toast-bg: #17231d;
+  --toast-text: #f3f7f5;
+  --toast-border: rgba(255, 255, 255, 0.12);
+  --toast-secondary-bg: rgba(255, 255, 255, 0.12);
+  --toast-secondary-hover: rgba(255, 255, 255, 0.2);
+
+  /* Layout metrics */
+  --sidebar-width: 224px;
+  --topbar-height: 58px;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Core surfaces & borders */
+  --bg: #111315;
+  --surface: #191c1f;
+  --surface-soft: #22262a;
+  --surface-hover: #282d32;
+  --border: #2c3136;
+  --border-strong: #3c434a;
+
+  /* Text hierarchy */
+  --text: #eef1f0;
+  --text-secondary: #cad2ce;
+  --muted: #93a09a;
+
+  /* Brand & semantic accents */
+  --brand: #34a873;
+  --brand-hover: #42bd85;
+  --brand-soft: rgba(52, 168, 115, 0.16);
+  --brand-border: rgba(52, 168, 115, 0.36);
+  --brand-fg: #0a1912;
+
+  --amber: #ebb054;
+  --amber-soft: rgba(235, 176, 84, 0.15);
+  --amber-border: rgba(235, 176, 84, 0.35);
+
+  --income: #45c496;
+
+  --danger: #f06e64;
+  --danger-soft: rgba(240, 110, 100, 0.15);
+  --danger-border: rgba(240, 110, 100, 0.36);
+
+  --focus: #42bd85;
+
+  /* Elevation */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.36);
+  --shadow-lg: 0 20px 60px rgba(0, 0, 0, 0.55);
+
+  /* Derived surface helpers */
+  --topbar-bg: rgba(17, 19, 21, 0.86);
+  --backdrop: rgba(0, 0, 0, 0.62);
+  --hero-bg: linear-gradient(155deg, rgba(52, 168, 115, 0.17) 0%, rgba(25, 28, 31, 0.96) 65%, #191c1f 100%);
+  --toast-bg: #262b30;
+  --toast-text: #f2f6f4;
+  --toast-border: rgba(255, 255, 255, 0.14);
+  --toast-secondary-bg: rgba(255, 255, 255, 0.1);
+  --toast-secondary-hover: rgba(255, 255, 255, 0.18);
+}

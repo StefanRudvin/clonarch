@@ -6,7 +6,7 @@ beforeEach(() => {
   vi.restoreAllMocks();
   localStorage.clear();
   delete document.documentElement.dataset.theme;
-  document.head.innerHTML = '<meta name="theme-color" content="#f5f7f4">';
+  document.head.innerHTML = '<meta name="theme-color" content="#f5f7f6">';
 });
 
 describe('appearance preferences', () => {
@@ -27,7 +27,7 @@ describe('appearance preferences', () => {
   ] as const)('resolves %s with system dark=%s to %s', (theme, systemDark, expected) => {
     applyTheme(theme, systemDark);
     expect(document.documentElement.dataset.theme).toBe(expected);
-    expect(document.querySelector('meta')?.getAttribute('content')).toBe(expected === 'dark' ? '#18181b' : '#f5f7f4');
+    expect(document.querySelector('meta')?.getAttribute('content')).toBe(expected === 'dark' ? '#111315' : '#f5f7f6');
   });
 
   it('continues to apply appearance when storage is blocked', () => {

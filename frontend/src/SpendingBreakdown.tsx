@@ -10,11 +10,18 @@ import SpendingPieCharts, { type PieSliceSelection } from './SpendingPieCharts';
 import TrendItemsDialog from './TrendItemsDialog';
 import './trends.css';
 
+type Category = { id: string; name: string };
+
 type Props = {
   month: string;
   basis: 'actual' | 'normalized';
   revision: number;
   load: (path: string, options?: RequestInit) => Promise<any>;
+  categories?: Category[];
+  onUpdateItem?: (
+    itemId: string,
+    patch: { category_id?: string | null; spend_type?: 'regular' | 'exceptional' },
+  ) => Promise<void>;
 };
 
 const spendingFilterOptions: { key: 'regular' | 'exceptional' | 'refunds'; label: string; hint: string }[] = [
@@ -25,7 +32,14 @@ const spendingFilterOptions: { key: 'regular' | 'exceptional' | 'refunds'; label
 
 const sum = (values: number[]) => values.reduce((a, b) => a + b, 0);
 
-export default function SpendingBreakdown({ month, basis, revision, load }: Props) {
+export default function SpendingBreakdown({
+  month,
+  basis,
+  revision,
+  load,
+  categories,
+  onUpdateItem,
+}: Props) {
   const [range, setRange] = useState(6);
   const [report, setReport] = useState<TrendReport | null>(null);
   const [filters, setFilters] = useState<TrendFilters>(defaultFilters);
@@ -47,10 +61,18 @@ export default function SpendingBreakdown({ month, basis, revision, load }: Prop
     setBusy(true);
     setError('');
     setReport(null);
-    load(`/reports/trends?end_month=${encodeURIComponent(month)}&months=${range}&basis=${basis}`, { signal: controller.signal })
-      .then(r => { if (!controller.signal.aborted) setReport(r.data); })
-      .catch(e => { if (!controller.signal.aborted) setError(e.message); })
-      .finally(() => { if (!controller.signal.aborted) setBusy(false); });
+    load(`/reports/trends?end_month=${encodeURIComponent(month)}&months=${range}&basis=${basis}`, {
+      signal: controller.signal,
+    })
+      .then(r => {
+        if (!controller.signal.aborted) setReport(r.data);
+      })
+      .catch(e => {
+        if (!controller.signal.aborted) setError(e.message);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setBusy(false);
+      });
     return () => controller.abort();
   }, [month, range, basis, revision, load, attempt]);
 
@@ -93,37 +115,40 @@ export default function SpendingBreakdown({ month, basis, revision, load }: Prop
         </div>
         <div className="trend-range" role="group" aria-label="Breakdown time range">
           {[3, 6, 12].map(n => (
-            <button key={n} aria-pressed={range === n} onClick={() => setRange(n)}>
+            <button key={n} type="button" aria-pressed={range === n} onClick={() => setRange(n)}>
               {n} months
             </button>
           ))}
         </div>
       </div>
 
-      <div className="trend-filter-grid pie-filter-grid" role="group" aria-label="Spending breakdown filters">
+      <div className="trend-filter-bar pie-filter-bar" role="group" aria-label="Spending breakdown filters">
         {spendingFilterOptions.map(option => (
           <button
             key={option.key}
-            className={`trend-filter filter-${option.key}`}
+            type="button"
+            className={`trend-filter-chip filter-${option.key}`}
             aria-pressed={filters[option.key]}
+            title={option.hint}
             onClick={() => setFilters(f => ({ ...f, [option.key]: !f[option.key] }))}
           >
-            <span className="trend-filter-title">
-              <i />
-              {option.label}
-              <b aria-hidden="true">{filters[option.key] ? '✓' : '+'}</b>
-            </span>
-            <small>{option.hint}</small>
+            <i aria-hidden="true" />
+            <span className="trend-filter-chip-label">{option.label}</span>
+            <b aria-hidden="true">{filters[option.key] ? '✓' : '+'}</b>
           </button>
         ))}
       </div>
 
       {busy ? (
-        <div className="panel trend-loading" role="status">Building your spending breakdown…</div>
+        <div className="panel trend-loading" role="status">
+          Building your spending breakdown…
+        </div>
       ) : error ? (
         <div className="panel error-text" role="alert">
           Could not load breakdown: {error}{' '}
-          <button className="secondary" onClick={() => setAttempt(v => v + 1)}>Retry</button>
+          <button className="secondary" onClick={() => setAttempt(v => v + 1)}>
+            Retry
+          </button>
         </div>
       ) : (
         report && (
@@ -136,7 +161,15 @@ export default function SpendingBreakdown({ month, basis, revision, load }: Prop
         )
       )}
 
-      {drilldown && <TrendItemsDialog selection={drilldown} load={load} onClose={() => setDrilldown(null)} />}
+      {drilldown && (
+        <TrendItemsDialog
+          selection={drilldown}
+          load={load}
+          onClose={() => setDrilldown(null)}
+          categories={categories}
+          onUpdateItem={onUpdateItem}
+        />
+      )}
     </section>
   );
 }

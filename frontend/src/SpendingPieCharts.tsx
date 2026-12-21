@@ -41,6 +41,7 @@ function MiniDonut({ pie }: { pie: MonthlyPieData }) {
             key={slice.categoryId}
             d={donutSlicePath(20, 20, 18, 10.5, slice.startAngle, slice.endAngle)}
             fill={slice.color}
+            fillRule="evenodd"
             stroke="var(--pie-bg, var(--trend-surface))"
             strokeWidth={pie.slices.length > 1 ? 1.2 : 0}
           />
@@ -128,11 +129,14 @@ function DonutChart({
                   className="pie-slice"
                   d={donutSlicePath(cx, cy, outerRadius, innerRadius, slice.startAngle, slice.endAngle)}
                   fill={slice.color}
+                  fillRule="evenodd"
                   stroke="var(--pie-bg, var(--trend-surface))"
                   strokeWidth={pie.slices.length > 1 ? (compact ? 1.5 : 2) : 0}
                   strokeLinejoin="round"
                   role="button"
                   tabIndex={0}
+                  data-month={pie.month}
+                  data-category-id={slice.categoryId}
                   aria-label={`${monthLabel(pie.month)} · ${slice.label}: ${money(slice.amountMinor)} (${slice.percentLabel})`}
                   onMouseEnter={() => onHover({ id: slice.categoryId, label: slice.label, color: slice.color })}
                   onMouseLeave={() => onHover(null)}

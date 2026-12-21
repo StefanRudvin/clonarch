@@ -12,7 +12,7 @@ export function readTheme(): Theme {
 export function applyTheme(theme: Theme, systemDark: boolean): void {
   const dark = theme === 'dark' || (theme === 'system' && systemDark);
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#18181b' : '#f5f7f4');
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#111315' : '#f5f7f6');
 }
 
 export function saveTheme(theme: Theme): void {
