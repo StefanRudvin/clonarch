@@ -31,7 +31,7 @@ export type TransactionsViewProps = {
   categoryColors?: Map<string, string>;
   load: ApiLoader;
   revision: number;
-  onUpdate: (tx: Tx, patch: object) => Promise<void>;
+  onUpdate: (tx: Tx, patch: object) => Promise<any>;
   onDelete: (tx: Tx) => Promise<void>;
   onSaveAllocation: (tx: Tx, startMonth: string, months: number) => Promise<void>;
   onRemoveAllocation: (tx: Tx) => Promise<void>;
@@ -299,9 +299,20 @@ export default function TransactionsView({
   }
 
   async function handleUpdate(tx: Tx, patch: object) {
-    await onUpdate(tx, patch);
+    const updated = (await onUpdate(tx, patch)) as Tx | undefined;
     if (selectedId === tx.id) {
-      setSelectedFallback(prev => (prev && prev.id === tx.id ? { ...prev, ...patch } : prev));
+      const nextTx = updated ?? ({ ...tx, ...patch } as Tx);
+      if (
+        scope === 'month' &&
+        typeof nextTx.purchase_date === 'string' &&
+        nextTx.purchase_date.slice(0, 7) !== month
+      ) {
+        closeInspector();
+      } else {
+        setSelectedFallback(prev =>
+          updated ? updated : prev && prev.id === tx.id ? { ...prev, ...patch } : prev,
+        );
+      }
     }
     if (scope === 'all' && refreshOnMutation) {
       setAttempt(v => v + 1);

@@ -16,11 +16,31 @@
   - Built `BudgetEditorModal` with `All | Non-essential | Essential` filter + search, 1-tap `3-mo avg · Use $X` autofill, 1-tap `Non-essential | Essential` toggle, exact string-to-cents input parsing, and live footer totals.
   - Added `OverviewBudgetPulse` to `OverviewView.tsx` (compact pace bar + Non-essential/Exceptional chips when configured, or 1-tap `Set up budgets →` opening the editor on `/budget` when unconfigured).
 - **Tests & Docs (`backend/tests/test_budgets.py`, `frontend/src/BudgetView.test.tsx`, `frontend/src/App.acceptance.test.tsx`, `docs/*.md`):**
-  - Backend pytest (`backend/.venv/bin/pytest -q backend/tests`): **48 passed** (up from 45; 3 new comprehensive tests in `test_budgets.py`).
-  - Frontend Vitest (`npm test --prefix frontend`): **87 passed across 12 test files** (up from 81; 5 new unit/component tests in `BudgetView.test.tsx` + 1 new full-stack Uvicorn/FastAPI + SQLite acceptance journey in `App.acceptance.test.tsx`).
+  - Merged `origin/master` (`7a5d52b` purchase-date overrides & `6b0f8e0` read-only MCP server) and verified combined suites:
+  - Backend pytest (`backend/.venv/bin/pytest -q backend/tests`): **56 passed** (including `test_budgets.py`, `test_date_overrides.py`, and `test_mcp_server.py`).
+  - Frontend Vitest (`npm test --prefix frontend`): **88 passed across 12 test files** (including `BudgetView.test.tsx`, `TransactionInspector.test.tsx`, and 3 full-stack Uvicorn/FastAPI + SQLite acceptance journeys in `App.acceptance.test.tsx`).
   - Frontend production build (`npm run build --prefix frontend`, `tsc -b && vite build`): passed cleanly.
-  - Offline local hydration only (`uv sync --extra test --frozen --offline` from local cache; local `node_modules` copy). Zero new packages/dependencies installed, zero external/Plaid/LLM calls, live `/home/rudi/clonarch/var/clonarch.sqlite3`, `.secrets/`, and running `clonarch.service` untouched.
-- **Unresolved / next:** Live browser and iPad Safari visual/touch review remains pending. Before deploying to `/home/rudi/clonarch`, take a mode-`0600` SQLite online backup under `var/backups/`, merge/pull, rebuild `frontend/dist`, and restart `clonarch.service` (`systemctl --user restart clonarch.service`) so startup `create_all` adds `category_budgets`.
+  - Offline local hydration only (`uv sync --extra test --frozen --offline` from local cache; local `node_modules` copy). Zero new packages/dependencies installed, zero external/Plaid/LLM calls.
+- **Unresolved / next:** Live browser and iPad Safari visual/touch review remains pending.
+
+## Monthly mortgage alignment & effective purchase-date overrides — 2026-12-21
+
+- **Approval & scope:** Owner requested auditing the `$2,900.00` household mortgage history so each month since the mortgage began (April 2026 onward; February 2026 home closing had no March payment) has a single mortgage payment, approved `1a` (keeping rules classification-only while adding source-preserving `purchase_date` overrides in backend Plaid sync, `PATCH /api/v1/transactions/{id}`, and the slide-over Transaction Inspector) and `2a` (creating a mode-`0600` online SQLite backup, applying the 2-row mortgage date fix to `/home/rudi/clonarch/var/clonarch.sqlite3`, and deploying/restarting `clonarch.service`). Zero new packages or dependencies, zero live Plaid/LLM calls, zero network/listener/boot configuration changes.
+- **Changed & new files:**
+  - `backend/src/clonarch/main.py`: added additive `source_purchase_date` and `date_locked` columns on `transactions` (auto-migrated in `lifespan`); updated `sync_plaid_connection` to always record `source_purchase_date` while preserving `purchase_date` whenever `date_locked` is `True`; extended `TransactionOut`/`tx_dicts` with `source_purchase_date`, `date_locked`, and `date_provenance: "user"`; extended `PATCH /api/v1/transactions/{id}` (`TransactionPatch`) with `purchase_date` and `reset_purchase_date` (`422` on null or conflicting flags) while keeping `date_locked` independent of `rule_locked` so date-only edits never pollute `/api/v1/rules/suggestions` and `POST /api/v1/rules/apply` never unlocks manual date adjustments.
+  - `frontend/src/TransactionInspector.tsx`, `frontend/src/TransactionList.tsx`, `frontend/src/TransactionsView.tsx`, `frontend/src/OverviewView.tsx`, `frontend/src/main.tsx`: added **Effective date** (`<input type="date">`) + **Save date** + original bank date note + **Reset to bank date** in `TransactionInspector`, `date adjusted` row tag in `TransactionList`, Toast **Undo** for date overrides/resets in `main.tsx`, and clean single-month drawer close when moving a transaction out of the active month.
+  - `scripts/normalize-mortgage-dates.py`: auditable, idempotent maintenance script (default `--dry-run` read-only rehearsal; `--apply` creates a mode-`0600` online SQLite backup, sets `5845dc43-70b8-4a3e-bcec-d237e3309a1d` `2026-05-30` → `2026-06-01` and `a9af574b-11a6-42c5-92a0-b7b0058a5a10` `2026-10-31` → `2026-11-01` with `date_locked=1` and `source_purchase_date` preserved, and verifies non-target fingerprints, FK/quick checks, unchanged row count/total minor units, and exact 1-per-month `$2,900.00` Housing counts across `2026-04`..`2026-12`).
+  - `backend/tests/test_date_overrides.py` (4 new tests) & `frontend/src/TransactionInspector.test.tsx` (+1 test + updated single-month cross-month move check).
+  - Updated `docs/API.md`, `docs/DECISIONS.md`, `docs/IMPLEMENTATION_STATUS.md`, and this handoff.
+- **Verification & deployment performed:**
+  - Worktree backend pytest: **49 passed**; live checkout backend pytest (including `test_mcp_server.py`): **53 passed**.
+  - `scripts/export-openapi.py`: passed cleanly.
+  - Frontend Vitest (`npm test --prefix frontend`): **82 passed across 11 test files** (including full-stack `App.acceptance.test.tsx`).
+  - Frontend production build (`npm run build`, `tsc -b && vite build`): passed cleanly in both worktree and `/home/rudi/clonarch`.
+  - Applied `scripts/normalize-mortgage-dates.py --apply --db /home/rudi/clonarch/var/clonarch.sqlite3` while `clonarch.service` was stopped; verified private mode-`0600` recovery backup `/home/rudi/clonarch/var/backups/before-mortgage-date-fix-20261221T231921575731Z.sqlite3` (contains financial data/credentials; never git/upload).
+  - Restarted `clonarch.service`: active, listener verified strictly `192.168.105.10:8787`, `/api/v1/health/ready` returned ready, and both live `/api/v1/reports/trends` and `clonarch` MCP `search_transactions` verified flat `$2,900.00` (`290000` minor units) Housing spending in every month `2026-04` through `2026-12` (`2026-03` = `0`).
+  - `git diff --check`: clean.
+- **Unresolved / next:** Refresh `http://192.168.105.10:8787` on iPad/browser to view the even `$2,900.00`/month Housing series across **Insights → Trends / Breakdown** (`2026-04`..`2026-12`). If a future 1st-of-month mortgage ACH pre-authorizes on a preceding Saturday/holiday (e.g., Jan 30 for Feb 1, 2027), tap the transaction to adjust its **Effective date** in the Inspector drawer.
 
 ## Modern UI redesign, unified workflows & expanded graph tests — 2026-12-21
 
@@ -40,6 +60,26 @@
   - Backend pytest (`pytest -q`): **45 passed**.
   - `git diff --check`: clean. Live DB, `.secrets/`, Plaid connections, and running `clonarch.service` untouched; no software or dependencies installed.
 - **Unresolved / next:** Live browser and iPad visual/touch review remains pending (this VM lacks headless browser system libraries). Merge/deploy to the main checkout and rebuild `frontend/dist` there when ready to view on `http://192.168.105.10:8787`.
+
+## Read-only global stdio MCP server for T3 Code / Antigravity — 2026-12-21
+
+- **Approval & scope:** Owner asked to investigate whether an MCP server was worthwhile vs. direct REST calls for querying monthly spending, outliers, and budgeting recommendations in T3 Code / Antigravity, then explicitly approved Option 1: building a local read-only `stdio` MCP server and registering it globally across all T3 threads on this VM (with explicit disclosure that querying Clonarch tools transmits returned summaries/matching transaction fields to the active LLM prompt context). Zero new packages/dependencies, zero network listeners/ports, zero `.secrets/` or Plaid API access, and zero mutations to live financial data.
+- **New & changed files:**
+  - `scripts/clonarch-mcp.py`: executable zero-new-dependency `stdio` MCP server (JSON-RPC 2.0 newline and `Content-Length` framing, `parse_float=Decimal`, exact integer minor-unit math, bounded linear-time `google-re2`) opening `var/clonarch.sqlite3` strictly read-only (`?mode=ro` + `PRAGMA query_only=ON`). Exposes five read-only tools:
+    1. `spending_summary` — actual and/or normalized monthly spending, regular vs. exceptional split, income, recorded surplus, ranked category breakdown, trailing active-month mean/median deltas (skipping zero-activity pre-history months), and multi-month trend.
+    2. `find_outliers` — category spending spikes with top driving transactions, largest regular purchases flagged against category typical ticket size and unallocated `>=$300` bill signals, separated exceptional transactions, and new/surging merchants.
+    3. `merchant_and_recurring_breakdown` — store-number/POS-prefix/refund-normalized merchant spend, active manual `recurring_expenses` schedules, detected multi-month subscription/recurring merchants with annualized run-rates, and high-frequency habitual merchants.
+    4. `search_transactions` — cross-month text or bounded RE2 regex search with month/date/category/account/kind/spend_type/USD-range filters and aggregate net spending across all matches.
+    5. `ledger_health_and_hygiene` — posted/pending counts, per-account date span, safe Plaid connection freshness (`access_token_encrypted` and `cursor` never selected), uncategorized totals/samples, pending local & AI rule suggestions, and large unallocated charges.
+  - `backend/tests/test_mcp_server.py`: 4 synthetic tests covering exact-cent reconciliation against `/api/v1/reports/monthly` and `/api/v1/reports/trends` (actual & normalized), active-month baseline filtering, category/transaction/merchant outlier detection, store-numbered merchant + refund grouping, RE2 search & bounds, read-only SQLite write rejection, Plaid secret non-exposure, and real subprocess `stdio` + `Content-Length` JSON-RPC framing.
+  - T3 Code global MCP config (`t3_mcp_server_update`, environment-wide, no `projectId`): registered `clonarch` running `/home/rudi/clonarch/backend/.venv/bin/python /home/rudi/clonarch/scripts/clonarch-mcp.py` with `CLONARCH_DATA_DIR=/home/rudi/clonarch/var` and `CLONARCH_TIMEZONE=America/New_York` so threads in any directory or git worktree resolve the live ledger.
+  - Updated `docs/DECISIONS.md`, `docs/IMPLEMENTATION_STATUS.md`, and `docs/HANDOFF.md`.
+- **Verification performed:**
+  - Backend pytest (`cd backend && ../.tools/bin/uv run --python ../.tools/python/cpython-3.12.16-linux-x86_64-gnu/bin/python3.12 pytest -q`): **49 passed** (including 4 new tests in `backend/tests/test_mcp_server.py`).
+  - Redacted live `stdio` MCP subprocess smoke check against running WAL `var/clonarch.sqlite3` (`initialize`, `tools/list`, and all 5 `tools/call` handlers): **all succeeded (`isError=False`)** without printing financial data; `clonarch.service` untouched and healthy.
+  - `t3_mcp_servers_read`: confirmed global `clonarch` server entry is enabled.
+  - `git diff --check`: clean.
+- **Unresolved / notes:** Antigravity ACP mounts newly registered MCP servers when a session starts, so **start a new T3 thread** (or reload the session) to see first-class `clonarch` MCP tools injected automatically in any workspace on this VM.
 
 ## Tier 1 full-stack acceptance test suite — 2026-12-12
 

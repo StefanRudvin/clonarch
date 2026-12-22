@@ -439,17 +439,36 @@ export function App() {
   );
 
   const updateTx = useCallback(
-    async (tx: Tx, patch: { category_id?: string | null; spend_type?: string; kind?: string }) => {
-      await api(`/transactions/${encodeURIComponent(tx.id)}`, {
+    async (
+      tx: Tx,
+      patch: {
+        category_id?: string | null;
+        spend_type?: string;
+        kind?: string;
+        purchase_date?: string;
+        reset_purchase_date?: boolean;
+      },
+    ): Promise<Tx | undefined> => {
+      const res = await api(`/transactions/${encodeURIComponent(tx.id)}`, {
         method: 'PATCH',
         body: JSON.stringify(patch),
       });
+      const updatedTx = res?.data as Tx | undefined;
 
       const label = tx.merchant || tx.description;
       const undoPatch: Record<string, unknown> = {};
       if ('category_id' in patch) undoPatch.category_id = tx.category_id;
       if ('spend_type' in patch) undoPatch.spend_type = tx.spend_type;
       if ('kind' in patch) undoPatch.kind = tx.kind;
+      if ('purchase_date' in patch) {
+        if (tx.date_locked) {
+          undoPatch.purchase_date = tx.purchase_date;
+        } else {
+          undoPatch.reset_purchase_date = true;
+        }
+      } else if (patch.reset_purchase_date && tx.date_locked) {
+        undoPatch.purchase_date = tx.purchase_date;
+      }
 
       let message = `Updated ${label}`;
       if ('category_id' in patch) {
@@ -459,6 +478,10 @@ export function App() {
         message = `Marked ${label} as ${patch.spend_type}`;
       } else if ('kind' in patch) {
         message = `Updated ${label} kind to ${patch.kind}`;
+      } else if ('purchase_date' in patch && patch.purchase_date) {
+        message = `Updated ${label} date → ${patch.purchase_date}`;
+      } else if (patch.reset_purchase_date) {
+        message = `Reset ${label} to original bank date${updatedTx?.purchase_date ? ` (${updatedTx.purchase_date})` : ''}`;
       }
 
       const actions: ToastAction[] = [];
@@ -490,6 +513,7 @@ export function App() {
 
       showToast(message, actions);
       await refresh();
+      return updatedTx;
     },
     [categoriesById, createRuleFromTx, refresh, showToast],
   );

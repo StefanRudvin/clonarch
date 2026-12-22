@@ -6,7 +6,7 @@ export type TransactionInspectorProps = {
   transaction: Tx | null;
   categories: { id: string; name: string }[];
   onClose: () => void;
-  onUpdate: (tx: Tx, patch: object) => Promise<void>;
+  onUpdate: (tx: Tx, patch: object) => Promise<any>;
   onDelete: (tx: Tx) => Promise<void>;
   onSaveAllocation: (tx: Tx, startMonth: string, months: number) => Promise<void>;
   onRemoveAllocation: (tx: Tx) => Promise<void>;
@@ -14,6 +14,7 @@ export type TransactionInspectorProps = {
 };
 
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+const DATE_RE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 const BASE_SPREAD_OPTIONS = [3, 6, 9, 12, 18, 24, 36, 48, 60];
 const PRESET_SPREAD_MONTHS = [3, 6, 12, 24];
 
@@ -53,12 +54,14 @@ export default function TransactionInspector({
 }: TransactionInspectorProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [draftDate, setDraftDate] = useState('');
   const [startMonth, setStartMonth] = useState('');
   const [spreadMonths, setSpreadMonths] = useState(12);
 
   useEffect(() => {
     if (!transaction) return;
     setError('');
+    setDraftDate(transaction.purchase_date);
     if (transaction.allocation) {
       setStartMonth(transaction.allocation.start_month);
       const span = monthDiff(
@@ -154,7 +157,15 @@ export default function TransactionInspector({
             >
               {money(currentTx.amount_minor)}
             </div>
-            {currentTx.date_provenance === 'posted_fallback' ? (
+            {currentTx.date_locked || currentTx.date_provenance === 'user' ? (
+              <p className="tiny inspector-date-note">
+                {currentTx.source_purchase_date &&
+                currentTx.source_purchase_date !== currentTx.purchase_date
+                  ? `Adjusted from bank date ${currentTx.source_purchase_date}`
+                  : 'Effective date adjusted'}
+                {currentTx.posted_date ? ` · Posted ${currentTx.posted_date}` : ''}
+              </p>
+            ) : currentTx.date_provenance === 'posted_fallback' ? (
               <p className="tiny inspector-date-note">
                 Purchase date unavailable; using posted date (
                 {currentTx.posted_date || currentTx.purchase_date}).
@@ -246,6 +257,50 @@ export default function TransactionInspector({
                 <option value="interest">Interest</option>
               </select>
             </label>
+
+            <div className="inspector-field">
+              <label htmlFor="inspector-effective-date">Effective date</label>
+              <input
+                id="inspector-effective-date"
+                type="date"
+                aria-label="Inspector effective date"
+                disabled={busy}
+                value={draftDate}
+                onChange={e => setDraftDate(e.target.value)}
+              />
+              {(draftDate !== currentTx.purchase_date || Boolean(currentTx.date_locked)) && (
+                <div className="inspector-card-actions">
+                  {draftDate !== currentTx.purchase_date && (
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={busy || !DATE_RE.test(draftDate)}
+                      onClick={() =>
+                        void runAction(async () => {
+                          await onUpdate(currentTx, { purchase_date: draftDate });
+                        })
+                      }
+                    >
+                      Save date
+                    </button>
+                  )}
+                  {currentTx.date_locked && (
+                    <button
+                      type="button"
+                      className="secondary"
+                      disabled={busy}
+                      onClick={() =>
+                        void runAction(async () => {
+                          await onUpdate(currentTx, { reset_purchase_date: true });
+                        })
+                      }
+                    >
+                      Reset to bank date
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
 
           {isSpreadEligible && (

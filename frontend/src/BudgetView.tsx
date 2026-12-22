@@ -541,10 +541,7 @@ export type BudgetViewProps = {
   revision: number;
   openEditorNonce?: number;
   load: ApiLoader;
-  onUpdateTx: (
-    tx: Tx,
-    patch: { category_id?: string | null; spend_type?: string; kind?: string },
-  ) => Promise<void>;
+  onUpdateTx: (tx: Tx, patch: object) => Promise<any>;
   onUpdateItemById: (
     itemId: string,
     patch: { category_id?: string | null; spend_type?: 'regular' | 'exceptional' },

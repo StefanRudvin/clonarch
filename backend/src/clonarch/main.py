@@ -27,7 +27,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, Text, case, create_engine, event, func, select
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, Text, case, create_engine, event, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
@@ -238,6 +238,7 @@ class Transaction(Base):
     amount_minor: Mapped[int] = mapped_column(Integer)
     currency: Mapped[str] = mapped_column(String(3), default="USD")
     purchase_date: Mapped[date] = mapped_column(Date)
+    source_purchase_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     posted_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     description: Mapped[str] = mapped_column(String(500))
     merchant: Mapped[str | None] = mapped_column(String(200), nullable=True)
@@ -249,6 +250,7 @@ class Transaction(Base):
     status: Mapped[str] = mapped_column(String(20), default="posted")
     rule_locked: Mapped[bool] = mapped_column(Boolean, default=False)
     rule_reviewed: Mapped[bool] = mapped_column(Boolean, default=False)
+    date_locked: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
@@ -471,10 +473,21 @@ class TransactionSearchIn(BaseModel):
 
 
 class TransactionPatch(BaseModel):
+    model_config = {"extra": "forbid"}
     category_id: str | None = None
     spend_type: Literal["regular", "exceptional"] | None = None
     kind: Literal["expense", "refund", "income", "transfer", "interest"] | None = None
     event: str | None = Field(default=None, max_length=120)
+    purchase_date: date | None = Field(default=None, ge=date(1900, 1, 1), le=date(9998, 12, 31))
+    reset_purchase_date: bool = False
+
+    @model_validator(mode="after")
+    def validate_date_override(self):
+        if "purchase_date" in self.model_fields_set and self.purchase_date is None:
+            raise ValueError("purchase_date cannot be null; set reset_purchase_date to restore the original date")
+        if "purchase_date" in self.model_fields_set and self.reset_purchase_date:
+            raise ValueError("Cannot specify both purchase_date and reset_purchase_date")
+        return self
 
 
 class RuleIn(BaseModel):
@@ -709,8 +722,10 @@ class TransactionOut(BaseModel):
     amount_minor: int
     currency: str
     purchase_date: str
+    source_purchase_date: str | None = None
     posted_date: str | None
     date_provenance: str
+    date_locked: bool = False
     description: str
     merchant: str | None
     kind: str
@@ -1125,10 +1140,13 @@ def tx_dicts(rows: list[Transaction], db: Session) -> list[dict[str, Any]]:
         result.append({
             "id": tx.id, "account_id": tx.account_id, "account_name": account.name if account else "Unknown",
             "amount_minor": tx.amount_minor, "currency": "USD", "purchase_date": tx.purchase_date.isoformat(),
+            "source_purchase_date": tx.source_purchase_date.isoformat() if tx.source_purchase_date else None,
             "posted_date": tx.posted_date.isoformat() if tx.posted_date else None,
-            "date_provenance": ("manual_purchase" if tx.source == "manual_recurring" else
+            "date_provenance": ("user" if tx.date_locked else
+                                "manual_purchase" if tx.source == "manual_recurring" else
                                 "posted_income" if tx.kind in {"income", "interest"} and tx.posted_date else
                                 "posted_fallback" if tx.posted_date and tx.purchase_date == tx.posted_date else "purchase_date"),
+            "date_locked": bool(tx.date_locked),
             "description": tx.description, "merchant": tx.merchant, "kind": tx.kind,
             "category_id": tx.category_id, "category": category.name if category else "Uncategorized",
             "spend_type": tx.spend_type, "event": tx.event, "source": tx.source, "status": tx.status,
@@ -1276,6 +1294,10 @@ async def lifespan(_: FastAPI):
         transaction_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(transactions)")}
         if "rule_reviewed" not in transaction_columns:
             conn.exec_driver_sql("ALTER TABLE transactions ADD COLUMN rule_reviewed BOOLEAN NOT NULL DEFAULT 0")
+        if "source_purchase_date" not in transaction_columns:
+            conn.exec_driver_sql("ALTER TABLE transactions ADD COLUMN source_purchase_date DATE")
+        if "date_locked" not in transaction_columns:
+            conn.exec_driver_sql("ALTER TABLE transactions ADD COLUMN date_locked BOOLEAN NOT NULL DEFAULT 0")
         rule_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(rules)")}
         if "kind" not in rule_columns:
             conn.exec_driver_sql("ALTER TABLE rules ADD COLUMN kind VARCHAR(20)")
@@ -1545,7 +1567,7 @@ def sync_plaid_connection(connection: PlaidConnection, db: Session) -> dict[str,
                 Transaction.status == ("pending" if is_pending else "posted"),
                 Transaction.currency == iso_currency,
                 Transaction.amount_minor == amount_minor,
-                Transaction.purchase_date == purchase,
+                or_(Transaction.purchase_date == purchase, Transaction.source_purchase_date == purchase),
                 Transaction.posted_date == posted,
                 Transaction.description == description,
             ).order_by(Transaction.id).limit(1)) if source is None else None
@@ -1553,8 +1575,9 @@ def sync_plaid_connection(connection: PlaidConnection, db: Session) -> dict[str,
                 tx = preserved
             else:
                 tx = Transaction(account_id=account_link.account_id, amount_minor=amount_minor,
-                                 purchase_date=purchase, posted_date=posted, description=description,
-                                 merchant=merchant, source="plaid", status="pending" if is_pending else "posted")
+                                 purchase_date=purchase, source_purchase_date=purchase, posted_date=posted,
+                                 description=description, merchant=merchant, source="plaid",
+                                 status="pending" if is_pending else "posted")
                 db.add(tx)
                 db.flush()
                 if source is not None:
@@ -1574,7 +1597,9 @@ def sync_plaid_connection(connection: PlaidConnection, db: Session) -> dict[str,
             kind = "income" if amount_minor > 0 and payroll_hint else ("transfer" if amount_minor > 0 else "expense")
         tx.account_id = account_link.account_id
         tx.amount_minor = amount_minor
-        tx.purchase_date = purchase
+        tx.source_purchase_date = purchase
+        if not tx.date_locked:
+            tx.purchase_date = purchase
         tx.posted_date = posted
         tx.description = description
         tx.merchant = merchant
@@ -1987,6 +2012,20 @@ def update_transaction(tx_id: str, payload: TransactionPatch, request: Request, 
     if tx.status == "deleted":
         raise HTTPException(409, "This transaction was deleted; refresh the list")
     changes = payload.model_dump(exclude_unset=True)
+    date_changed = False
+    if "purchase_date" in changes:
+        new_purchase_date = changes.pop("purchase_date")
+        if tx.source_purchase_date is None:
+            tx.source_purchase_date = tx.purchase_date
+        tx.purchase_date = new_purchase_date
+        tx.date_locked = True
+        date_changed = True
+    if "reset_purchase_date" in changes:
+        if changes.pop("reset_purchase_date"):
+            if tx.source_purchase_date is not None:
+                tx.purchase_date = tx.source_purchase_date
+            tx.date_locked = False
+            date_changed = True
     if "category_id" in changes and changes["category_id"] and not db.get(Category, changes["category_id"]):
         raise HTTPException(422, "Unknown category")
     next_kind = changes.get("kind", tx.kind)
@@ -2006,7 +2045,8 @@ def update_transaction(tx_id: str, payload: TransactionPatch, request: Request, 
             db.delete(stale_allocation)
     if any(key in changes for key in ("category_id", "spend_type", "kind")):
         tx.rule_reviewed = False
-    tx.rule_locked = True
+    if any(key in changes for key in ("category_id", "spend_type", "kind", "event")) or not date_changed:
+        tx.rule_locked = True
     db.commit()
     return envelope(tx_dict(tx, db), request)
 
