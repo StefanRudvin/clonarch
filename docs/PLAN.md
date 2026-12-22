@@ -65,6 +65,10 @@ Owner requested recurring manual expenses on unconnected accounts. Implemented s
 
 Dedicated Search tab with a read-only server-side text/RE2 endpoint, all-month matching/counts/pagination, shared inline classification/allocation/manual-delete controls, invalid-pattern/error/retry handling and full dates. Search does not use the capped monthly result set. Current implementation is a streamed scan with per-request snapshot and offset pages, not the eventual indexed/revision-bound cursor/bulk-edit system. No new dependencies or provider operations. Contract and verification: API.md, ARCHITECTURE.md and HANDOFF.md.
 
+### Implemented follow-up: Monthly Budget glance, non-essential tracking & exceptional spotlight (2026-12-21)
+
+Owner requested a glanceable monthly budget feature focused on preset targets for main categories, non-essential spending visibility, and big exceptional purchase highlights. Implemented additive `category_budgets` table, `GET`/`PUT /api/v1/budgets`, `GET /api/v1/reports/budget` (reconciling to `/reports/monthly` in both `Actual` and `Smoothed` bases), dedicated **Budget** tab (`/budget`) with calendar pace markers, preset editor with 1-tap 3-month average autofill and `Non-essential`/`Essential` category tags, Exceptional + `$250+` Regular purchase spotlight with 1-tap `Mark exceptional`, and compact **Overview** Budget Pulse card. Zero new dependencies or external calls; rule-only JSON backups remain free of budget dollar targets.
+
 ## Phase 3 — Safe CSV imports, source reconciliation and export
 
 Tasks:

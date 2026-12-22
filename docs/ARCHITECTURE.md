@@ -156,6 +156,15 @@ A separate Search tab queries all posted transactions without the selected month
 
 The shared transaction list component serves Overview, Transactions and Search, keeping single-record category/spend-type/kind editing, allocation controls, manual Delete protection, inline pending/error states and refresh behavior aligned. Search shows full dates and current source, hides the irrelevant month picker, and keeps its active query after changes. It does not add bulk edits, financial/source editing, search persistence, account linking or automatic rule creation.
 
+### Implemented monthly budget glance & non-essential tracking (2026-12-21)
+
+A dedicated **Budget** tab (`/budget`) plus a compact **Overview** Budget Pulse card answer *“how is the budget going this month?”* without introducing envelope rollover accounting or mixing one-off purchases into everyday targets:
+
+- **Orthogonal classification:** each category has an editable **Non-essential** vs. **Essential** tag (with smart name-based defaults) and an optional standing monthly preset in integer USD cents (`category_budgets`). Category budget progress bars measure net **Regular** spending (`regular` expenses minus `regular` refunds) in either `Actual` or `Smoothed` (`normalized`) basis.
+- **Calendar pacing:** `GET /api/v1/reports/budget` computes integer basis-point month progress in `America/New_York`, powering `On pace` / `Watch pace` (5% buffer over elapsed month ratio) / `Over budget` status pills and a vertical “Today” tick mark across progress meters when viewing the current month.
+- **Full regular reconciliation:** unbudgeted categories and `Uncategorized` regular spending are listed transparently below budgeted bars, and archived categories with historical spend are included as unbudgeted rows so `regular_total_spent_minor` reconciles to `/api/v1/reports/monthly` to the exact cent.
+- **Exceptional & $250+ spotlight:** all posted `exceptional` items affecting the month (including off-month spread shares in `Smoothed` view) are spotlighted largest-first alongside `$250.00+` non-recurring `regular` expenses, which offer a 1-tap **Mark exceptional** action (backed by `PATCH /transactions/{id}` and Toast Undo) plus slide-over `TransactionInspector` access.
+
 ## 7. Plaid integration
 
 Owner intends Plaid Trial and will provide authorization. Official public docs checked 2026-10-27 confirm free Trial with **10 lifetime Production Items** (deletion does not replenish); actual entitlement and LAN-IP Link still need testing. See [INTEGRATIONS.md](INTEGRATIONS.md) for citations and sample response. Latest inventory is two Chase + two Amex cards plus owner's Chase checking; assign ownership/login grouping during Link. Avoid recreating Items, including to expand initial history. Sandbox development does not prove production eligibility.

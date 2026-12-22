@@ -525,4 +525,117 @@ describe('Clonarch full-stack Tier 1 acceptance journeys', () => {
     },
     35000,
   );
+
+  it(
+    'sets up monthly category budgets from Overview pulse, tracks Non-essential vs Essential pace, highlights Exceptional & $250+ Regular items, and supports 1-tap Mark exceptional + Undo',
+    async () => {
+      activeBackend = await startIsolatedBackend();
+      render(<App />);
+
+      await screen.findByRole('heading', { name: 'Overview' });
+      await selectHeaderMonth('2026-11');
+      await screen.findByText('2026-11 · purchase date');
+
+      const accountsRes = await activeBackend.requestWithSession('/accounts');
+      const card = (await accountsRes.json()).data.find((a: any) => a.kind === 'credit_card');
+      const categoriesRes = await activeBackend.requestWithSession('/categories');
+      const cats: Record<string, string> = Object.fromEntries(
+        (await categoriesRes.json()).data.map((c: any) => [c.name, c.id]),
+      );
+
+      // Seed Nov 2026 spending: $320 Dining (Regular, >= $250), $180 Groceries (Regular), $950 Micro Center (Exceptional Shopping).
+      for (const tx of [
+        {
+          account_id: card.id,
+          purchase_date: '2026-11-08',
+          description: 'CELEBRATION BISTRO',
+          amount_minor: -32000,
+          kind: 'expense',
+          spend_type: 'regular',
+          category_id: cats.Dining,
+        },
+        {
+          account_id: card.id,
+          purchase_date: '2026-11-12',
+          description: 'TRADER JOES MARKET',
+          amount_minor: -18000,
+          kind: 'expense',
+          spend_type: 'regular',
+          category_id: cats.Groceries,
+        },
+        {
+          account_id: card.id,
+          purchase_date: '2026-11-15',
+          description: 'MICRO CENTER MONITOR',
+          amount_minor: -95000,
+          kind: 'expense',
+          spend_type: 'exceptional',
+          category_id: cats.Shopping,
+        },
+      ]) {
+        const res = await activeBackend.requestWithSession('/transactions', {
+          method: 'POST',
+          body: JSON.stringify(tx),
+        });
+        expect(res.status).toBe(201);
+      }
+
+      // Refresh Overview by toggling month or re-selecting -> pulse prompt appears with Set up budgets ->
+      await selectHeaderMonth('2026-10');
+      await selectHeaderMonth('2026-11');
+
+      const pulseSection = await screen.findByLabelText('Monthly budget status');
+      expect(within(pulseSection).getByText('$320.00')).toBeTruthy();
+      expect(within(pulseSection).getByText('$950.00')).toBeTruthy();
+
+      // Click Set up budgets -> navigates to /budget and opens Edit category budgets dialog automatically!
+      fireEvent.click(within(pulseSection).getByRole('button', { name: 'Set up budgets →' }));
+      const editor = await screen.findByRole('dialog', { name: 'Edit category budgets' });
+
+      fireEvent.change(within(editor).getByLabelText('Monthly budget for Dining'), {
+        target: { value: '500' },
+      });
+      fireEvent.change(within(editor).getByLabelText('Monthly budget for Groceries'), {
+        target: { value: '600' },
+      });
+      fireEvent.click(within(editor).getByRole('button', { name: 'Save budgets' }));
+
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: 'Edit category budgets' })).toBeNull(),
+      );
+      await screen.findByText(/Saved 2 monthly category budgets/i);
+
+      // Verify Budget hero & spotlights: $500 spent of $1,100 budgeted = $600.00 left; Exceptional = $950.00; $250+ flagged = CELEBRATION BISTRO.
+      await screen.findByText('$600.00 left');
+      const excList = screen.getByRole('list', { name: 'Exceptional purchases this month' });
+      expect(within(excList).getByText('MICRO CENTER MONITOR')).toBeTruthy();
+
+      const largeRegList = screen.getByRole('list', { name: 'Large regular purchases to review' });
+      expect(within(largeRegList).getByText('CELEBRATION BISTRO')).toBeTruthy();
+
+      // 1-tap Mark CELEBRATION BISTRO as exceptional -> budget left increases to $920.00 left ($180 / $1,100), exceptional list now has 2 items!
+      fireEvent.click(
+        within(largeRegList).getByRole('button', { name: 'Mark CELEBRATION BISTRO as exceptional' }),
+      );
+      await screen.findByText(/Marked CELEBRATION BISTRO as exceptional/i);
+      await screen.findByText('$920.00 left');
+      expect(
+        within(screen.getByRole('list', { name: 'Exceptional purchases this month' })).getByText(
+          'CELEBRATION BISTRO',
+        ),
+      ).toBeTruthy();
+
+      // Click Toast Undo -> CELEBRATION BISTRO returns to Regular and budget returns to $600.00 left!
+      fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+      await screen.findByText(/Reverted change to CELEBRATION BISTRO/i);
+      await screen.findByText('$600.00 left');
+
+      // Return to Overview -> compact Budget Pulse card now shows Under budget ($600.00 left of $1,100.00 budgeted).
+      fireEvent.click(within(sidebarNav()).getByRole('button', { name: 'Overview' }));
+      const configuredPulse = await screen.findByLabelText('Monthly budget status');
+      await within(configuredPulse).findByText('$600.00 left of $1,100.00 budgeted');
+      expect(within(configuredPulse).getByText('Under budget')).toBeTruthy();
+    },
+    35000,
+  );
 });

@@ -291,6 +291,20 @@ These additions are **shipped** in 0.1 while keeping existing LAN browser behavi
 
 Standard envelope data: `{items, total, total_contribution_minor, offset, limit}`; each item has shipped transaction fields plus `contribution_minor` (positive expense, negative refund). Original `amount_minor` retains its signed ledger value. Offset pagination defaults 0/100, max limit 100; total contribution covers every matching item, not just the page. Both charts open the same paginated detail dialog; ledger changes between pages are not snapshot-isolated. No mutation or provider calls.
 
+### Shipped monthly category budgets & glance report (0.1 — 2026-12-21)
+
+These three endpoints power the **Budget** tab (`/budget`), the Budget Preset Editor, and the **Overview** Budget Pulse card. All amounts are integer USD minor units; same-origin Host/Origin/session/CSRF protections apply and typed Pydantic `response_model` annotations are exported to OpenAPI 3.1.
+
+- `GET /api/v1/budgets` → `Envelope[list[CategoryBudgetOut]]`: returns one item per active (`archived=false`) category ordered by name: `{category_id, category_name, is_essential, monthly_budget_minor}`. Categories without a stored `category_budgets` row derive `is_essential` from the smart default set (`Housing`, `Home`, `Home maintenance`, `Utilities`, `Groceries`, `Insurance`, `Transport`, `Health`, `Tax`, `Tithing` = `true`; all others = `false`) and `monthly_budget_minor: null`. Query-only.
+- `PUT /api/v1/budgets` → `Envelope[list[CategoryBudgetOut]]`: atomic `BEGIN IMMEDIATE` batch upsert `{items: [{category_id, is_essential, monthly_budget_minor}]}`. `monthly_budget_minor` must be a strict positive integer (`1..100,000,000,000`) or `null` (clears preset while retaining `is_essential`); `0`, negative numbers, floats, non-boolean `is_essential`, duplicate `category_id`s, and unknown/archived categories return `422`.
+- `GET /api/v1/reports/budget?month=YYYY-MM&basis=actual|normalized` → `Envelope[BudgetReportOut]`: single consistent read snapshot (`BEGIN`) returning:
+  - `month`, `currency` (`"USD"`), `timezone`, `basis` (`"actual"` default or `"normalized"`).
+  - `pace`: `{state: "past"|"current"|"future", day_of_month, days_in_month, elapsed_ratio_bps}` (`0..10000` integer basis points computed against Eastern `household_today()`).
+  - `summary`: `{has_budgets, budgeted_count, total_budget_minor, total_budgeted_spent_minor, non_essential_budget_minor, non_essential_budgeted_spent_minor, non_essential_unbudgeted_spent_minor, non_essential_total_spent_minor, non_essential_3mo_avg_minor, essential_budget_minor, essential_budgeted_spent_minor, essential_unbudgeted_spent_minor, essential_total_spent_minor, uncategorized_regular_spent_minor, regular_total_spent_minor, exceptional_total_spent_minor, overall_total_spent_minor}`. `regular_total_spent_minor` and `exceptional_total_spent_minor` reconcile to the exact cent with `GET /api/v1/reports/monthly` in both bases. Income, transfers, interest, pending, removed, and soft-deleted manual rows are excluded.
+  - `categories`: active categories plus `"uncategorized"` (and any archived category with nonzero spend in `month`, treated as unbudgeted so totals never drop cents) with `{category_id, category_name, is_essential, monthly_budget_minor, regular_spent_minor, exceptional_spent_minor, prior_3mo_regular_avg_minor, tx_count}`. Prior 3-month regular averages divide across the 1–3 prior calendar months that contain posted records.
+  - `exceptional_items`: all posted `spend_type="exceptional"` expenses/refunds contributing to `month` in `basis` (including off-month spread schedules in `normalized` mode), sorted by `abs(contribution_minor)` descending. Each item includes `TransactionOut` fields plus `contribution_minor`.
+  - `large_regular_items`: posted `kind="expense"`, `spend_type="regular"`, `source!="manual_recurring"` items contributing `>= 25000` (`$250.00+`) in `month`/`basis`, prioritizing Non-essential/Uncategorized items first and sorted by `contribution_minor` descending (capped at 25).
+
 ### Target reports/coverage API
 
 | Method/path | Request | Result / behavior |

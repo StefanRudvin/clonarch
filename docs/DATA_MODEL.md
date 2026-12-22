@@ -129,6 +129,12 @@ This is a concrete addition to the running schema, separate from proposed recurr
 - Generation is serialized by SQLite `BEGIN IMMEDIATE`; ledger inserts, occurrence identity and cursor advance commit together. Failed work rolls back; replay sees the permanent occurrence identity and does not recreate or overwrite an existing payment. Template edits use optimistic versions and first materialize dates already due using the old values. No automatic cross-account/bank/import matching.
 - New tables are created by the existing `Base.metadata.create_all` startup path. This does not claim Alembic migrations are wired in. Take a private SQLite online backup before deployment. Rule-only GitHub snapshots do not protect these schedules or transaction history.
 
+## Implemented 0.1 addition: monthly category budgets & tier classification (2026-12-21)
+
+- `category_budgets`: `category_id` (PK, FK `categories.id`), `is_essential` (boolean; `True` = Essential, `False` = Non-essential), nullable integer USD `monthly_budget_minor` (`1..100,000,000,000` positive cents when preset is active; `NULL` when unbudgeted), and UTC `updated_at`.
+- Kept in its own additive table (created via `Base.metadata.create_all`) rather than adding columns to `categories` so `scripts/backup-rules.py` (`SELECT * FROM categories WHERE id IN (SELECT category_id FROM rules)`) continues exporting only `{id, name, archived}` and never leaks private household dollar budget presets into `backups/rules.json`.
+- Category essentiality (`is_essential`) and preset budget (`monthly_budget_minor`) remain strictly orthogonal to per-transaction `spend_type` (`regular` / `exceptional`), `kind`, and recurring payment schedules. Uncategorized (`category_id IS NULL`) has no preset budget and is surfaced explicitly under non-essential/needs-review spending so uncategorized charges never disappear from regular totals.
+
 ## Annual-bill normalization
 
 ### expense_allocations

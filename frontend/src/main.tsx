@@ -7,6 +7,7 @@ import { type Tx } from './TransactionList';
 import TransactionInspector from './TransactionInspector';
 import TransactionsView from './TransactionsView';
 import OverviewView from './OverviewView';
+import BudgetView from './BudgetView';
 import InsightsView, { type InsightsSubTab } from './InsightsView';
 import RulesHub from './RulesHub';
 import AccountsView from './AccountsView';
@@ -16,6 +17,7 @@ import { ManualTransactionForm } from './ManualTransactions';
 import { categoryColor, defaultFilters, type TrendFilters } from './trends';
 import {
   AccountsIcon,
+  BudgetIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   CloseIcon,
@@ -109,6 +111,9 @@ function readRouteState(fallbackMonth: string): RouteState {
   const rawBasis = params.get('basis');
   const basis: Basis = rawBasis === 'normalized' ? 'normalized' : 'actual';
 
+  if (pathname === '/budget') {
+    return { section: 'budget', insightsSubTab: 'breakdown', month, basis };
+  }
   if (pathname === '/transactions' || pathname === '/search') {
     return { section: 'transactions', insightsSubTab: 'breakdown', month, basis };
   }
@@ -177,6 +182,7 @@ function ThemeSegmented() {
 
 const SECTION_TITLES: Record<NavSection, string> = {
   overview: 'Overview',
+  budget: 'Budget',
   transactions: 'Transactions',
   insights: 'Insights',
   rules: 'Rules',
@@ -226,6 +232,7 @@ export function App() {
     shareLabel?: string;
   } | null>(null);
   const [addModalOpen, setAddModalOpen] = useState(false);
+  const [budgetEditorNonce, setBudgetEditorNonce] = useState(0);
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -648,8 +655,9 @@ export function App() {
     }
   }, [plaid, refresh, showToast]);
 
-  const showMonthControl = section === 'overview' || section === 'transactions' || section === 'insights';
-  const showBasisControl = section === 'overview' || section === 'insights';
+  const showMonthControl =
+    section === 'overview' || section === 'budget' || section === 'transactions' || section === 'insights';
+  const showBasisControl = section === 'overview' || section === 'budget' || section === 'insights';
 
   return (
     <div className="app-shell">
@@ -671,6 +679,16 @@ export function App() {
           >
             <OverviewIcon size={18} />
             <span>Overview</span>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-item${section === 'budget' ? ' active' : ''}`}
+            aria-current={section === 'budget' ? 'page' : undefined}
+            onClick={() => navigateTo('budget')}
+          >
+            <BudgetIcon size={18} />
+            <span>Budget</span>
           </button>
 
           <button
@@ -826,6 +844,10 @@ export function App() {
                   onSelectTx={tx => setOverviewSelectedTxId(tx.id)}
                   selectedTxId={overviewSelectedTxId}
                   onSyncPlaid={syncPlaid}
+                  onNavigateBudget={opts => {
+                    if (opts?.openEditor) setBudgetEditorNonce(v => v + 1);
+                    navigateTo('budget');
+                  }}
                   onNavigateTransactions={opts => {
                     const onlyUncat = Boolean(opts?.onlyUncategorized);
                     setOnlyUncategorized(onlyUncat);
@@ -846,6 +868,25 @@ export function App() {
                       filters: { ...defaultFilters },
                     })
                   }
+                />
+              )}
+
+              {section === 'budget' && (
+                <BudgetView
+                  month={month}
+                  basis={basis}
+                  categories={categories}
+                  categoryColors={categoryColors}
+                  revision={reportRevision}
+                  openEditorNonce={budgetEditorNonce}
+                  load={api}
+                  onUpdateTx={updateTx}
+                  onUpdateItemById={updateItemById}
+                  onDeleteTx={deleteTx}
+                  onSaveAllocation={saveAllocation}
+                  onRemoveAllocation={removeAllocation}
+                  onCreateRuleFromTx={tx => createRuleFromTx(tx)}
+                  onBudgetsSaved={handleMessageAndRefresh}
                 />
               )}
 
@@ -934,6 +975,14 @@ export function App() {
         >
           <OverviewIcon size={20} />
           <span>Overview</span>
+        </button>
+        <button
+          type="button"
+          className={section === 'budget' ? 'active' : undefined}
+          onClick={() => navigateTo('budget')}
+        >
+          <BudgetIcon size={20} />
+          <span>Budget</span>
         </button>
         <button
           type="button"
