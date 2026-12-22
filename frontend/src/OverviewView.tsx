@@ -22,7 +22,7 @@ export type OverviewViewProps = {
   uncategorizedCount: number;
   revision: number;
   load: ApiLoader;
-  onUpdateTx: (tx: Tx, patch: object) => Promise<void>;
+  onUpdateTx: (tx: Tx, patch: object) => Promise<any>;
   onDeleteTx: (tx: Tx) => Promise<void>;
   onAllocateTx: (tx: Tx) => void;
   onSelectTx: (tx: Tx) => void;

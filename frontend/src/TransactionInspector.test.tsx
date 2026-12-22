@@ -238,6 +238,42 @@ describe('TransactionInspector', () => {
     expect(alert.textContent).toContain('Expense amounts must be negative');
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it('edits effective date, displays original bank date when locked, and supports resetting to bank date', async () => {
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = render(<TransactionInspector {...makeProps({ onUpdate })} />);
+
+    const dateInput = screen.getByLabelText('Inspector effective date') as HTMLInputElement;
+    expect(dateInput.value).toBe('2026-10-14');
+    expect(screen.queryByRole('button', { name: 'Save date' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Reset to bank date' })).toBeNull();
+
+    fireEvent.change(dateInput, { target: { value: '2026-11-01' } });
+    const saveDateBtn = screen.getByRole('button', { name: 'Save date' });
+    fireEvent.click(saveDateBtn);
+    await waitFor(() =>
+      expect(onUpdate).toHaveBeenCalledWith(bankTx, { purchase_date: '2026-11-01' }),
+    );
+
+    const lockedTx: Tx = {
+      ...bankTx,
+      purchase_date: '2026-11-01',
+      source_purchase_date: '2026-10-14',
+      date_locked: true,
+      date_provenance: 'user',
+    };
+    rerender(<TransactionInspector {...makeProps({ transaction: lockedTx, onUpdate })} />);
+
+    expect(
+      screen.getByText(/Adjusted from bank date 2026-10-14 · Posted 2026-10-16/),
+    ).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Save date' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reset to bank date' }));
+    await waitFor(() =>
+      expect(onUpdate).toHaveBeenCalledWith(lockedTx, { reset_purchase_date: true }),
+    );
+  });
 });
 
 describe('TransactionsView integration', () => {
@@ -274,8 +310,17 @@ describe('TransactionsView integration', () => {
     fireEvent.click(screen.getByText('Cava Grill'));
     expect(screen.getByRole('dialog', { name: 'Transaction details: Cava Grill' })).toBeTruthy();
 
+    // Moving a transaction's effective date into another month closes the single-month inspector cleanly
+    fireEvent.change(screen.getByLabelText('Inspector effective date'), {
+      target: { value: '2026-11-01' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save date' }));
+    await waitFor(() =>
+      expect(onUpdate).toHaveBeenCalledWith(bankTx, { purchase_date: '2026-11-01' }),
+    );
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
     // Switching to All months queries POST /transactions/search
-    fireEvent.click(screen.getByRole('button', { name: 'Close transaction details' }));
     fireEvent.click(screen.getByRole('button', { name: 'All months' }));
     await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
     expect(load.mock.calls[0][0]).toBe('/transactions/search');

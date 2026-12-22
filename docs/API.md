@@ -123,6 +123,15 @@ Bulk patches use the same mutable fields but no individual expected_version; pre
 
 CSV export protects spreadsheet users: quote normally and neutralize formula prefixes in textual fields; preserve true numeric amount columns. Use `Content-Disposition` with a server-selected safe filename. The export format is documented separately from bank-specific input mapping and can round-trip with an explicit Clonarch import mapping.
 
+### Implemented 0.1: source-preserving effective purchase-date overrides (2026-12-21)
+
+Shipped `PATCH /api/v1/transactions/{id}` now accepts optional `purchase_date` (`YYYY-MM-DD`, bounded `1900-01-01`..`9998-12-31`) or `reset_purchase_date: true` alongside existing classification fields (`category_id`, `spend_type`, `kind`, `event`). Requires the existing same-origin session/Origin/CSRF protections; unknown fields, explicit `purchase_date: null`, or specifying both `purchase_date` and `reset_purchase_date: true` return `422`.
+
+- Setting `purchase_date` preserves the original `source_purchase_date` (`YYYY-MM-DD` or null on manual rows without a prior bank date), updates `purchase_date`, sets `date_locked: true`, and exposes `date_provenance: "user"` on transaction responses (`TransactionOut` includes `date_locked: boolean` and `source_purchase_date: string | null`).
+- Subsequent Plaid `added`/`modified` syncs and pending-to-posted replacements always update `source_purchase_date` to the latest provider date while leaving `purchase_date` intact whenever `date_locked` is `true`.
+- `date_locked` is tracked independently of `rule_locked`: date-only edits do not enqueue a pending rule suggestion in `/api/v1/rules/suggestions`, and `POST /api/v1/rules/apply` ("Re-apply all rules") preserves manual date overrides on rule-matched transactions.
+- Setting `reset_purchase_date: true` restores `purchase_date` from `source_purchase_date` (when present) and clears `date_locked` back to `false`.
+
 ### Implemented 0.1: all-month text/regex search (2026-10-30)
 
 POST `/transactions/search` is a **query-only** shipped endpoint; requires the existing same-origin session/Origin/CSRF protections, but no idempotency key. JSON body, rather than URL parameters, keeps merchant/pattern searches out of access-log URLs. No ledger writes, provider calls or persisted search history.

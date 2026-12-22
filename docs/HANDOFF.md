@@ -1,5 +1,24 @@
 # Handoff — updated 2026-12-21
 
+## Monthly mortgage alignment & effective purchase-date overrides — 2026-12-21
+
+- **Approval & scope:** Owner requested auditing the `$2,900.00` household mortgage history so each month since the mortgage began (April 2026 onward; February 2026 home closing had no March payment) has a single mortgage payment, approved `1a` (keeping rules classification-only while adding source-preserving `purchase_date` overrides in backend Plaid sync, `PATCH /api/v1/transactions/{id}`, and the slide-over Transaction Inspector) and `2a` (creating a mode-`0600` online SQLite backup, applying the 2-row mortgage date fix to `/home/rudi/clonarch/var/clonarch.sqlite3`, and deploying/restarting `clonarch.service`). Zero new packages or dependencies, zero live Plaid/LLM calls, zero network/listener/boot configuration changes.
+- **Changed & new files:**
+  - `backend/src/clonarch/main.py`: added additive `source_purchase_date` and `date_locked` columns on `transactions` (auto-migrated in `lifespan`); updated `sync_plaid_connection` to always record `source_purchase_date` while preserving `purchase_date` whenever `date_locked` is `True`; extended `TransactionOut`/`tx_dicts` with `source_purchase_date`, `date_locked`, and `date_provenance: "user"`; extended `PATCH /api/v1/transactions/{id}` (`TransactionPatch`) with `purchase_date` and `reset_purchase_date` (`422` on null or conflicting flags) while keeping `date_locked` independent of `rule_locked` so date-only edits never pollute `/api/v1/rules/suggestions` and `POST /api/v1/rules/apply` never unlocks manual date adjustments.
+  - `frontend/src/TransactionInspector.tsx`, `frontend/src/TransactionList.tsx`, `frontend/src/TransactionsView.tsx`, `frontend/src/OverviewView.tsx`, `frontend/src/main.tsx`: added **Effective date** (`<input type="date">`) + **Save date** + original bank date note + **Reset to bank date** in `TransactionInspector`, `date adjusted` row tag in `TransactionList`, Toast **Undo** for date overrides/resets in `main.tsx`, and clean single-month drawer close when moving a transaction out of the active month.
+  - `scripts/normalize-mortgage-dates.py`: auditable, idempotent maintenance script (default `--dry-run` read-only rehearsal; `--apply` creates a mode-`0600` online SQLite backup, sets `5845dc43-70b8-4a3e-bcec-d237e3309a1d` `2026-05-30` → `2026-06-01` and `a9af574b-11a6-42c5-92a0-b7b0058a5a10` `2026-10-31` → `2026-11-01` with `date_locked=1` and `source_purchase_date` preserved, and verifies non-target fingerprints, FK/quick checks, unchanged row count/total minor units, and exact 1-per-month `$2,900.00` Housing counts across `2026-04`..`2026-12`).
+  - `backend/tests/test_date_overrides.py` (4 new tests) & `frontend/src/TransactionInspector.test.tsx` (+1 test + updated single-month cross-month move check).
+  - Updated `docs/API.md`, `docs/DECISIONS.md`, `docs/IMPLEMENTATION_STATUS.md`, and this handoff.
+- **Verification & deployment performed:**
+  - Worktree backend pytest: **49 passed**; live checkout backend pytest (including `test_mcp_server.py`): **53 passed**.
+  - `scripts/export-openapi.py`: passed cleanly.
+  - Frontend Vitest (`npm test --prefix frontend`): **82 passed across 11 test files** (including full-stack `App.acceptance.test.tsx`).
+  - Frontend production build (`npm run build`, `tsc -b && vite build`): passed cleanly in both worktree and `/home/rudi/clonarch`.
+  - Applied `scripts/normalize-mortgage-dates.py --apply --db /home/rudi/clonarch/var/clonarch.sqlite3` while `clonarch.service` was stopped; verified private mode-`0600` recovery backup `/home/rudi/clonarch/var/backups/before-mortgage-date-fix-20261221T231921575731Z.sqlite3` (contains financial data/credentials; never git/upload).
+  - Restarted `clonarch.service`: active, listener verified strictly `192.168.105.10:8787`, `/api/v1/health/ready` returned ready, and both live `/api/v1/reports/trends` and `clonarch` MCP `search_transactions` verified flat `$2,900.00` (`290000` minor units) Housing spending in every month `2026-04` through `2026-12` (`2026-03` = `0`).
+  - `git diff --check`: clean.
+- **Unresolved / next:** Refresh `http://192.168.105.10:8787` on iPad/browser to view the even `$2,900.00`/month Housing series across **Insights → Trends / Breakdown** (`2026-04`..`2026-12`). If a future 1st-of-month mortgage ACH pre-authorizes on a preceding Saturday/holiday (e.g., Jan 30 for Feb 1, 2027), tap the transaction to adjust its **Effective date** in the Inspector drawer.
+
 ## Modern UI redesign, unified workflows & expanded graph tests — 2026-12-21
 
 - Owner reviewed visual prototypes and approved implementing the full modern web UI redesign (zero new packages, zero backend/API/schema changes, live DB/secrets/service untouched).

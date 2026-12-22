@@ -5,7 +5,8 @@ import { categoryColor } from './trends';
 
 export type Tx = {
   id: string; account_id: string; account_name: string; amount_minor: number; currency: string;
-  purchase_date: string; posted_date: string | null; date_provenance: string;
+  purchase_date: string; source_purchase_date?: string | null; posted_date: string | null; date_provenance: string;
+  date_locked?: boolean;
   description: string; merchant: string | null; kind: string; category_id: string | null;
   category: string; spend_type: string; event: string | null; source: string;
   recurring_id: string | null; can_delete: boolean;
@@ -132,6 +133,18 @@ function TransactionRow({
             {tx.date_provenance === 'posted_fallback' && (
               <span className="tx-tag tx-tag-warn" title="Purchase date unavailable; using posted date">
                 posted fallback
+              </span>
+            )}
+            {tx.date_provenance === 'user' && (
+              <span
+                className="tx-tag"
+                title={
+                  tx.source_purchase_date && tx.source_purchase_date !== tx.purchase_date
+                    ? `Adjusted from original bank date ${tx.source_purchase_date}`
+                    : 'Effective date adjusted manually'
+                }
+              >
+                date adjusted
               </span>
             )}
             {tx.recurring_id && <span className="tx-tag">Monthly manual</span>}
