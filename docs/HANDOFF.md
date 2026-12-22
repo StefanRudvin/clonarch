@@ -38,6 +38,26 @@
   - `git diff --check`: clean. Live DB, `.secrets/`, Plaid connections, and running `clonarch.service` untouched; no software or dependencies installed.
 - **Unresolved / next:** Live browser and iPad visual/touch review remains pending (this VM lacks headless browser system libraries). Merge/deploy to the main checkout and rebuild `frontend/dist` there when ready to view on `http://192.168.105.10:8787`.
 
+## Read-only global stdio MCP server for T3 Code / Antigravity — 2026-12-21
+
+- **Approval & scope:** Owner asked to investigate whether an MCP server was worthwhile vs. direct REST calls for querying monthly spending, outliers, and budgeting recommendations in T3 Code / Antigravity, then explicitly approved Option 1: building a local read-only `stdio` MCP server and registering it globally across all T3 threads on this VM (with explicit disclosure that querying Clonarch tools transmits returned summaries/matching transaction fields to the active LLM prompt context). Zero new packages/dependencies, zero network listeners/ports, zero `.secrets/` or Plaid API access, and zero mutations to live financial data.
+- **New & changed files:**
+  - `scripts/clonarch-mcp.py`: executable zero-new-dependency `stdio` MCP server (JSON-RPC 2.0 newline and `Content-Length` framing, `parse_float=Decimal`, exact integer minor-unit math, bounded linear-time `google-re2`) opening `var/clonarch.sqlite3` strictly read-only (`?mode=ro` + `PRAGMA query_only=ON`). Exposes five read-only tools:
+    1. `spending_summary` — actual and/or normalized monthly spending, regular vs. exceptional split, income, recorded surplus, ranked category breakdown, trailing active-month mean/median deltas (skipping zero-activity pre-history months), and multi-month trend.
+    2. `find_outliers` — category spending spikes with top driving transactions, largest regular purchases flagged against category typical ticket size and unallocated `>=$300` bill signals, separated exceptional transactions, and new/surging merchants.
+    3. `merchant_and_recurring_breakdown` — store-number/POS-prefix/refund-normalized merchant spend, active manual `recurring_expenses` schedules, detected multi-month subscription/recurring merchants with annualized run-rates, and high-frequency habitual merchants.
+    4. `search_transactions` — cross-month text or bounded RE2 regex search with month/date/category/account/kind/spend_type/USD-range filters and aggregate net spending across all matches.
+    5. `ledger_health_and_hygiene` — posted/pending counts, per-account date span, safe Plaid connection freshness (`access_token_encrypted` and `cursor` never selected), uncategorized totals/samples, pending local & AI rule suggestions, and large unallocated charges.
+  - `backend/tests/test_mcp_server.py`: 4 synthetic tests covering exact-cent reconciliation against `/api/v1/reports/monthly` and `/api/v1/reports/trends` (actual & normalized), active-month baseline filtering, category/transaction/merchant outlier detection, store-numbered merchant + refund grouping, RE2 search & bounds, read-only SQLite write rejection, Plaid secret non-exposure, and real subprocess `stdio` + `Content-Length` JSON-RPC framing.
+  - T3 Code global MCP config (`t3_mcp_server_update`, environment-wide, no `projectId`): registered `clonarch` running `/home/rudi/clonarch/backend/.venv/bin/python /home/rudi/clonarch/scripts/clonarch-mcp.py` with `CLONARCH_DATA_DIR=/home/rudi/clonarch/var` and `CLONARCH_TIMEZONE=America/New_York` so threads in any directory or git worktree resolve the live ledger.
+  - Updated `docs/DECISIONS.md`, `docs/IMPLEMENTATION_STATUS.md`, and `docs/HANDOFF.md`.
+- **Verification performed:**
+  - Backend pytest (`cd backend && ../.tools/bin/uv run --python ../.tools/python/cpython-3.12.16-linux-x86_64-gnu/bin/python3.12 pytest -q`): **49 passed** (including 4 new tests in `backend/tests/test_mcp_server.py`).
+  - Redacted live `stdio` MCP subprocess smoke check against running WAL `var/clonarch.sqlite3` (`initialize`, `tools/list`, and all 5 `tools/call` handlers): **all succeeded (`isError=False`)** without printing financial data; `clonarch.service` untouched and healthy.
+  - `t3_mcp_servers_read`: confirmed global `clonarch` server entry is enabled.
+  - `git diff --check`: clean.
+- **Unresolved / notes:** Antigravity ACP mounts newly registered MCP servers when a session starts, so **start a new T3 thread** (or reload the session) to see first-class `clonarch` MCP tools injected automatically in any workspace on this VM.
+
 ## Tier 1 full-stack acceptance test suite — 2026-12-12
 
 - Owner requested implementing Tier 1 headless acceptance tests (zero new dependencies, isolated from live data and `.secrets/`) covering real backend journeys and real React `<App />` ↔ real FastAPI/SQLite flows.
